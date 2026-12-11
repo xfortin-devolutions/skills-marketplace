@@ -23,8 +23,8 @@ Restart Claude Code. The repository is private: you need read access to it.
 ### vm-toolkit (0.x, experimental)
 
 The `vm` skill and an MCP server (`vm`): throwaway VMs of the OS a product ships on (Windows on QEMU, macOS on tart),
-cloned per use from a golden image, sharing a worktree live (`R:` on Windows). Build and test in the guest, launch the app in its desktop, take
-screenshots and drive it, apply test data, open it in Screen Sharing. `vmt dashboard` shows what the VMs keep on the
+cloned per use from a golden image, sharing a worktree live (`R:` on Windows). Build on the Mac (in the guest only as a
+last resort), test in the guest, launch the app in its desktop, take screenshots and drive it, apply test data, open it in Screen Sharing. `vmt dashboard` shows what the VMs keep on the
 Mac (running VMs, checkpoints, VM folders, images) and cleans it up from a browser. The factory runs its loop on it; any agent can use
 it too (the MCP server for other harnesses, e.g. a FleetView agent).
 

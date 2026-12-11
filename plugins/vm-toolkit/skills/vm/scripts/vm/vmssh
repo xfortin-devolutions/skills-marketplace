@@ -40,7 +40,9 @@ fi
 
 ENC=$(printf '%s\n%s\n' "$PRELUDE" "$BODY" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
 # PowerShell sends its error stream as CLIXML over a non-interactive session: keep the messages, drop the markup.
-"${SSH[@]}" "powershell -NoProfile -NonInteractive -EncodedCommand $ENC" 2>&1 \
+# The guest's SSH shell is PowerShell too (golden image's DefaultShell), and it reports a failed inner command as 1:
+# `exit $LASTEXITCODE` passes the script's own exit code through.
+"${SSH[@]}" "powershell -NoProfile -NonInteractive -EncodedCommand $ENC; exit \$LASTEXITCODE" 2>&1 \
     | perl -ne 'next if /^#< CLIXML/; if (/^<Objs Version=/) { my @e = /<S S="Error">(.*?)<\/S>/g; next unless @e;
         $_ = "PS ERROR: " . join("", @e) . "\n"; s/_x000D__x000A_/ /g; s/_x000A_/ /g } print'
 exit "${PIPESTATUS[0]}"

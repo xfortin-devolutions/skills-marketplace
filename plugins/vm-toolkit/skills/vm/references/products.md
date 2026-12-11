@@ -63,10 +63,11 @@ No build or test command lives here: that is the targets' job, in the guest.
 | `HOST_BUILD` | no | a bash script that builds what `build.ps1` builds, on the Mac (cross-compiled for the guest), usually `$TARGET_DIR/host-build.sh` |
 
 The scripts run in the guest with the worktree at `R:` (Windows), sent by `vmssh`, which runs in SSH's session 0 (no
-desktop). A macOS guest's scripts are bash, run as `admin` over SSH, with the worktree at `"$R"` (`/Volumes/My Shared
-Files/wt`); `open` from there starts an app in the signed-in desktop session. A Linux guest's are bash too, as `admin`,
-with the worktree at `"$R"` (`/mnt/wt`); `vmt-desktop <command>` (the image's) starts an app in the desktop session. The
-inputs of a bash script are shell variables set before it: `$Project`, `$Filter`, and `$NoBuild` (`1`, or empty). Callers run them through `scripts/guest.sh` (`vmt guest`, the MCP server's `vm_build`, `vm_test`,
+desktop); `scripts/vm/win-desktop.ps1`, sent ahead of a script, defines `Invoke-InDesktop`, which runs a script in the
+signed-in desktop session (an Interactive scheduled task) and returns its output and exit code. A macOS guest's scripts
+are bash, run as `admin` over SSH, with the worktree at `"$R"` (`/Volumes/My Shared Files/wt`); `open` from there
+starts an app in the signed-in desktop session. A Linux guest's are bash too, as `admin`, with the worktree at `"$R"`
+(`/mnt/wt`); `vmt-desktop <command>` (the image's) starts an app in the desktop session. The inputs of a bash script are shell variables set before it: `$Project`, `$Filter`, and `$NoBuild` (`1`, or empty). Callers run them through `scripts/guest.sh` (`vmt guest`, the MCP server's `vm_build`, `vm_test`,
 `vm_app_launch`), which sets their inputs and reads their verdict:
 
 | Script | Inputs | Must | Ends with |
@@ -87,8 +88,9 @@ guest as before. Then:
   always set: the guest never builds a host-built worktree (its restore would rewrite `obj/` with its own paths).
 - A worktree built one way and then the other: `guest build --clean` once.
 - `HOST_BUILD --check` (with `$WORKTREE`): exit 0 when this Mac can build that worktree, else print why and exit non-zero;
-  guest.sh then builds in the guest and says why (`info` and `build` print it). RDM checks for its cross-compile fix
-  in the worktree's commit and a .NET 10 SDK.
+  guest.sh then builds in the guest and says why (`info` and `build` print it). That fallback is the last resort (30
+  minutes and more over the share, against about 5 on the Mac): fix the reason on the Mac when it can be fixed, else
+  the user decides. RDM checks for its cross-compile fix in the worktree's commit and a .NET 10 SDK.
 
 The output must be what the guest's build makes, not just compile. Before adding `HOST_BUILD`, prove on a VM that the
 Mac-built app launches and does its main jobs (in RDM: open an RDP and an SSH session, which need native files), and

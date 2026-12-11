@@ -1,18 +1,23 @@
 ---
 name: vm
-description: "[EXPERIMENTAL] Throwaway VMs of a product's target OS (Windows 11 ARM64 on QEMU, macOS and Ubuntu Linux on tart), run from a Mac: build and test a repo's worktree inside a VM that shares it live (or build it on the Mac when the product cross-compiles, and only test and run it in the VM), launch the built app in the guest's desktop, take screenshots and drive it with mouse and keyboard, record a demo video with captions, apply test data, and open the VM's screen for a person (TigerVNC with a shared clipboard, else Screen Sharing). Products (RDM, Devolutions Console, …) are defined per repo: the repo's .vm/ folder, else a definition bundled with this skill. Also the one-time golden image, product VM layers (IIS, SQL Server, DVLS…), and setting up a new product. Use when the user says 'test this branch on Windows', 'test it on macOS', 'test it on Linux', 'set up the macOS VM', 'set up the Linux VM', 'build it in a VM', 'show me the app in the VM', 'set up the VM image', 'build the console layer', 'add a product to the VMs', or when an agent needs a real target OS to check a change. The same tools are an MCP server (vm_up, vm_build, vm_screenshot, …) for agents in other harnesses. The factory skill runs its loop on these VMs."
+description: "[EXPERIMENTAL] Throwaway VMs of a product's target OS (Windows 11 ARM64 on QEMU, macOS and Ubuntu Linux on tart), run from a Mac: build a repo's worktree on the Mac and test and run it in a VM that shares it live (a build in the guest is the last resort), launch the built app in the guest's desktop, take screenshots and drive it with mouse and keyboard, record a demo video with captions, apply test data, and open the VM's screen for a person (TigerVNC with a shared clipboard, else Screen Sharing). Products (RDM, Devolutions Console, …) are defined per repo: the repo's .vm/ folder, else a definition bundled with this skill. Also the one-time golden image, product VM layers (IIS, SQL Server, DVLS…), and setting up a new product. Use when the user says 'test this branch on Windows', 'test it on macOS', 'test it on Linux', 'set up the macOS VM', 'set up the Linux VM', 'build it in a VM', 'show me the app in the VM', 'set up the VM image', 'build the console layer', 'add a product to the VMs', or when an agent needs a real target OS to check a change. The same tools are an MCP server (vm_up, vm_build, vm_screenshot, …) for agents in other harnesses. The factory skill runs its loop on these VMs."
 ---
 
 # VM toolkit
 
 Throwaway VMs of the OS a product ships on, cloned per use from a read-only golden image (copy-on-write: seconds to
-boot, nothing kept). The VM shares a worktree from this Mac live as `R:`, so a build in the guest sees every edit and its
-output stays in the worktree (incremental across reboots). A target that cross-compiles (`HOST_BUILD`: RDM and the
-Console have one) builds on the Mac instead, into the same worktree: `guest build` boots no VM, and the VM only tests
-and runs what the Mac built (`guest test` builds the test project on the Mac first). A worktree the Mac can't build (an
-RDM commit before its cross-compile fix, no .NET 10 SDK) builds in the guest, and says why; `VM_HOST_BUILD=no` in
-`~/.vm-toolkit/config.sh` builds everything in the guest.
-Never run `dotnet` yourself for a target: `guest build` builds it where the target and the machine say.
+boot, nothing kept). The VM shares a worktree from this Mac live as `R:`, and sees every edit.
+
+**Build on the Mac.** A target that cross-compiles (`HOST_BUILD`: RDM and the Console have one) builds on the Mac into
+the shared worktree: `guest build` boots no VM, and the VM only tests and runs what the Mac built (`guest test` builds
+the test project on the Mac first). A build in the guest is the **last resort**: over the share it takes 30 minutes and
+more and fails on copy errors, where the Mac takes about 5. `guest build` falls back to it by itself when the Mac can't
+build that worktree (an RDM commit before its cross-compile fix, no .NET 10 SDK), so check before building:
+`bash $V/vmt guest <vm dir> on-host build` exits 0 when the Mac builds it. When it doesn't,
+`WORKTREE=<worktree> bash <script> --check` prints why (`<script>`: the `HOST_BUILD` line of `<vm dir>/guest.conf`):
+fix that on the Mac when you can (install the SDK), else ask the user before `guest build`. Run every build through
+`guest build`, which picks the Mac, rather than `dotnet` or a target's `build.ps1` sent to the guest. `VM_HOST_BUILD=no`
+in `~/.vm-toolkit/config.sh` (the machine owner's choice) builds everything in the guest.
 
 **macOS guests** (a product's `macos` target, e.g. `vmt init … --product rdm --target macos`) are tart VMs, not QEMU: each
 an instant APFS clone of a lean macOS image with no SDK. The Mac always builds; the guest only runs the app, from the
@@ -66,8 +71,8 @@ says how to set up and use it.
 3. `bash $V/vmt guest <vm dir> build [<project>] [--clean]`, `… test [--no-build] <project> [<filter>]`: the first
    guest command boots the VM (waiting for a free slot), and it powers off after `VM_IDLE_MIN` (10) idle minutes; the
    next command boots it again. `vmt up <vm dir> --keep` instead keeps it up until `vmt down`, for a person looking at
-   it. A target that can build on the Mac (`vmt products` says "can build on the Mac") boots
-   nothing for `build`, and this Mac needs the .NET SDK. Exit 0 green, 1 red (the change), 3 harness error (the VM, the share, a restore: not the change; retry or say so).
+   it. A target that can build on the Mac (`vmt products` says "can build on the Mac") boots nothing for `build`,
+   and this Mac needs the .NET SDK. A build that says it fell back to the guest: see **Build on the Mac** above. Exit 0 green, 1 red (the change), 3 harness error (the VM, the share, a restore: not the change; retry or say so).
    The summary prints the errors and the log's path (`<vm dir>/build.log`, `test.log`).
 4. The app: `vmt guest <vm dir> app launch`, then `app wait <s>`, `app shot` (prints the PNG's path: read it),
    `app click <x> <y> [right|double]`, `app type <text>`, `app key ctrl-n tab ret`, `app scroll <x> <y> <n>`,
@@ -187,8 +192,9 @@ definitions the repo already uses). While the repo shouldn't carry it, put it in
 repo instead (copy `templates/product/` there, commit it to the marketplace repo). Fill every `TODO` with the user,
 reading the repo first: `product.sh` (app name, `CODE_PATHS`, targets), per target `target.sh` (guest OS, image, share
 check) and the three scripts (`build.ps1` builds what ships, `test.ps1` one test project with a filter, `launch.ps1`
-starts the build in the desktop session and prints `LAUNCH OK`). `bash $V/vmt check <name>` until OK, then prove the
-scripts on a VM (**use a VM**). The `rdm` and `console` definitions in `projects/devolutions-rdm/` are worked examples.
+starts the build in the desktop session and prints `LAUNCH OK`). When the product cross-compiles, give its target a
+`host-build.sh` too, so it builds on the Mac ([references/products.md](references/products.md), "Building on the Mac").
+`bash $V/vmt check <name>` until OK, then prove the scripts on a VM (**use a VM**). The `rdm` and `console` definitions in `projects/devolutions-rdm/` are worked examples.
 
 ## Where things are
 

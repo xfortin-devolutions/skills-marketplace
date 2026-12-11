@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# dpm-desktop-vm: DPM desktop in a throwaway macOS or Linux VM, driven from this Mac over its accessibility tree by the
-# probe in the RDM repo's DPM/tools/qa/macos-probe (macOS) or DPM/tools/qa/linux-probe (Linux, AT-SPI). Apple silicon
-# Macs only. Run it from inside a Devolutions/RDM checkout: that worktree is the one built and shared. Setup and how it
-# works: README.md beside it.
+# dpm-desktop-vm: DPM desktop in a throwaway macOS, Linux or Windows VM, driven from this Mac over its accessibility tree
+# by the probe in the RDM repo's DPM/tools/qa/macos-probe (macOS), DPM/tools/qa/linux-probe (Linux, AT-SPI) or
+# TestAutoE2E/tools/desktop-probe.ps1 (Windows, UI Automation). Apple silicon Macs only. Run it from inside a
+# Devolutions/RDM checkout: that worktree is the one built and shared. Setup and how it works: README.md beside it.
 #
-#   dpm-desktop-vm [--linux | --target macos|linux] <command>   (or DPM_VM_TARGET=linux; default macos)
+#   dpm-desktop-vm [--linux | --windows | --target macos|linux|windows] <command>   (or DPM_VM_TARGET=...; default macos)
 #
 #   dpm-desktop-vm up                 boot this worktree's VM, start the proxy, install the probe, check its grants
 #   dpm-desktop-vm grant              ask the VM for the probe's grants; on macOS a person turns them on in the VM's screen,
-#                             on Linux it turns accessibility on itself
+#                             on Linux it turns accessibility on itself; Windows needs none
 #   dpm-desktop-vm deploy             build DPM (self-contained Debug) on this Mac and copy it into the VM
 #   dpm-desktop-vm start              start that DPM in the VM on a fresh data root, with --automation
 #   dpm-desktop-vm <verb> [options]   a probe verb: tree, find, invoke, set, show, focus, click, type, key, menu, idle,
 #                                windows, pid, stop, attach. Options: --id --name --type --in --value --timeout --depth
 #                                --ids-only --extras; --secret <account> sets or types its password, --secret-user
-#                                <account> its username (neither is ever printed)
+#                                <account> its username (neither is ever printed). Windows: no menu bar (menu --extras is
+#                                the tray icon's menu) and no `windows`; also --index <n> and headings
 #   dpm-desktop-vm browser-login <account>   finish the DVLS sign-in page DPM asked a browser for, in a throwaway Chrome here
 #   dpm-desktop-vm screenshot         DPM's window, copied to this Mac (prints the local path)
 #   dpm-desktop-vm vmshot             the whole VM screen (a macOS dialog over DPM shows here, not in screenshot)
@@ -23,7 +24,8 @@
 #   dpm-desktop-vm screen             open the VM's screen on this Mac (to watch, or to turn the grants on)
 #   dpm-desktop-vm status | ssh [cmd] | down
 #
-# Env: DPM_VM_FOLDER (VM folder, default <vm root>/mcp/dpm-<worktree folder>, dpm-linux-<worktree folder> on Linux),
+# Env: DPM_VM_FOLDER (VM folder, default <vm root>/mcp/dpm-<worktree folder>, dpm-linux-<...> on Linux, dpm-windows-<...>
+# on Windows),
 # DPM_WT (the RDM worktree, default the checkout of the current folder), VMT_SCRIPTS (the vm-toolkit's scripts folder,
 # default the one this script ships in), DPM_VM_CREDS
 # (default ~/automation/creds.json). <account>: a FleetView test account or `dpm-qa.ps1 secret-set` name, else a
@@ -38,6 +40,7 @@ V=${VMT_SCRIPTS:-$(cd "$HERE/../../../scripts" && pwd)}
 TARGET=${DPM_VM_TARGET:-macos}
 case "${1:-}" in
   --linux) TARGET=linux; shift ;;
+  --windows) TARGET=windows; shift ;;
   --macos) TARGET=macos; shift ;;
   --target) TARGET=${2:-}; shift 2 ;;
 esac
@@ -64,7 +67,17 @@ case "$TARGET" in
     # Apart from the macOS ports, so a macOS and a Linux VM in the same slot can run side by side.
     PROXY_BASE=18200
     ;;
-  *) echo "dpm-desktop-vm: unknown target '$TARGET' (macos or linux)" >&2; exit 1 ;;
+  windows)
+    # The QA tooling's own Windows driver (dpm-qa.ps1 uses it on a Windows QA machine), run in the guest's desktop session.
+    # No proxy: QEMU's network leaves from this Mac's own sockets, which WARP carries.
+    RID=win-arm64
+    GUEST_DPM='C:\Users\rdmtest\dpm'
+    PROBE_SRC=$WT/TestAutoE2E/tools/desktop-probe.ps1
+    GUEST_PROBE='C:\Users\rdmtest\dpm-qa-probe\desktop-probe.ps1'
+    FOLDER_PREFIX=dpm-windows
+    PROXY_BASE=
+    ;;
+  *) echo "dpm-desktop-vm: unknown target '$TARGET' (macos, linux or windows)" >&2; exit 1 ;;
 esac
 PUBLISH=$WT/DPM/publish/vm-$RID
 
@@ -77,13 +90,17 @@ STATE=$D/dpm-vm
 
 load_env() {
   [ -f "$D/vm/vm.env" ] || die "no VM in $D: run 'dpm-desktop-vm up'"
+  # The Windows VM's env sets neither the user nor the host nor the shell: drop any a caller exported for a tart VM.
+  unset VM_USER VM_SSH_HOST VM_GUEST_SHELL
   # shellcheck disable=SC1091
   . "$D/vm/vm.env"
   local base=(-i "$VM_HOME/id_ed25519" -o UserKnownHostsFile="$VM_KNOWN_HOSTS" -o StrictHostKeyChecking=no
     -o LogLevel=ERROR -o ConnectTimeout=10)
   SSH_OPTS=("${base[@]}" -p "$VM_SSH_PORT")
   SCP_OPTS=("${base[@]}" -P "$VM_SSH_PORT")
-  PROXY_PORT=$((PROXY_BASE + VM_SLOT))
+  # The Windows VM (QEMU): rdmtest, on a port forwarded to 127.0.0.1; no proxy.
+  VM_USER=${VM_USER:-rdmtest} VM_SSH_HOST=${VM_SSH_HOST:-127.0.0.1}
+  PROXY_PORT=${PROXY_BASE:+$((PROXY_BASE + VM_SLOT))}
 }
 gssh() { ssh "${SSH_OPTS[@]}" "$VM_USER@$VM_SSH_HOST" "$@"; }
 kill_pidfile() { [ -f "$1" ] && kill "$(cat "$1")" 2> /dev/null; rm -f "$1"; }
@@ -134,11 +151,25 @@ JS
 
 # The same, moved into the VM for the probe, which deletes it on reading. Prints the guest path.
 account_to_guest() {
-  local local_file guest
+  local local_file rc
   local_file=$(account_to_file "$1" "$2") || exit 1
-  guest="/tmp/dpm-vm-s-$(uuidgen)"
-  gssh "umask 077; cat > '$guest'" < "$local_file"
+  file_to_guest "$local_file"; rc=$?
   rm -f "$local_file"
+  return $rc
+}
+
+# A file of this Mac's, copied into the guest's temp folder (only its user reads it there); prints the guest path.
+file_to_guest() {
+  local guest
+  if [ "$TARGET" = windows ]; then
+    guest="dpm-vm-s-$(uuidgen)"
+    scp -q "${SCP_OPTS[@]}" "$1" "$VM_USER@$VM_SSH_HOST:AppData/Local/Temp/$guest" ||
+      { echo "dpm-desktop-vm: copying a value into the VM failed" >&2; return 1; }
+    echo "C:\\Users\\$VM_USER\\AppData\\Local\\Temp\\$guest"
+    return
+  fi
+  guest="/tmp/dpm-vm-s-$(uuidgen)"
+  gssh "umask 077; cat > '$guest'" < "$1"
   echo "$guest"
 }
 
@@ -146,6 +177,8 @@ account_to_guest() {
 
 # Through LaunchServices (`open`), so macOS checks the probe's own Accessibility grant, not sshd's.
 probe() {
+  [ "$TARGET" = windows ] && { probe_windows "$@"; return; }
+  [ "$1" = headings ] && die "headings is the Windows probe's only (dpm-desktop-vm --windows)"
   local args=() secret_file="" a
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -172,6 +205,19 @@ probe() {
 
 install_probe() {
   local wanted built
+  if [ "$TARGET" = windows ]; then
+    [ -f "$PROBE_SRC" ] || die "no $PROBE_SRC in this checkout"
+    wanted=$(shasum -a 256 "$PROBE_SRC" | cut -d' ' -f1 | tr a-f A-F)
+    if [ "$(wps "(Get-FileHash '$GUEST_PROBE' -ErrorAction SilentlyContinue).Hash" | tr -d '\r')" != "$wanted" ]; then
+      wps "New-Item -ItemType Directory -Force (Split-Path '$GUEST_PROBE') | Out-Null" > /dev/null &&
+        scp -q "${SCP_OPTS[@]}" "$PROBE_SRC" "$VM_USER@$VM_SSH_HOST:dpm-qa-probe/desktop-probe.ps1" ||
+        die "copying the probe into the VM failed"
+      echo "probe: installed in the VM"
+    else
+      echo "probe: up to date in the VM"
+    fi
+    return
+  fi
   if [ "$TARGET" = linux ]; then
     wanted=$(shasum -a 256 "$PROBE_SRC" | cut -d' ' -f1)
     if [ "$(gssh "sha256sum '$GUEST_PROBE' 2> /dev/null | cut -d' ' -f1")" != "$wanted" ]; then
@@ -200,6 +246,16 @@ install_probe() {
 
 check_grants() {
   local out code=0
+  if [ "$TARGET" = windows ]; then
+    # UI Automation needs no grant; what it needs is the signed-in desktop session the probe runs in.
+    out=$(echo 'exit 0' | wdesk 30) || code=$?
+    if [ "$code" -ne 0 ]; then
+      echo "probe: no desktop session in the VM (exit $code): $out"
+      return 1
+    fi
+    echo "probe: UI Automation needs no grant on Windows; desktop session of $VM_USER: up"
+    return 0
+  fi
   out=$(probe check) || code=$?
   echo "$out" | sed 's/^/probe /'
   # A probe that could not run (SSH down, Python's GI missing) says nothing about the grants: not a pass.
@@ -221,6 +277,11 @@ check_grants() {
 
 # The data root of the DPM the probe started, from the probe's state in the VM.
 guest_data_root() {
+  if [ "$TARGET" = windows ]; then
+    wps '$s = "$env:TEMP\TestAutoE2E.Probe\state.json"; if (-not (Test-Path $s)) { exit 1 }
+(Get-Content $s -Raw | ConvertFrom-Json).DataRoot' | tr -d '\r'
+    return "${PIPESTATUS[0]}"
+  fi
   if [ "$TARGET" = linux ]; then
     gssh "python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"dataRoot\"])' '$GUEST_PROBE_CACHE/default/state.json' 2> /dev/null"
   else
@@ -231,6 +292,7 @@ guest_data_root() {
 # --- proxy: the VM's traffic leaves from this Mac, so Cloudflare WARP carries it -----------------------------------
 
 start_proxy() {
+  [ -n "$PROXY_PORT" ] || { echo "proxy: none (the VM's traffic already leaves from this Mac)"; return 0; }
   mkdir -p "$STATE"
   kill_pidfile "$STATE/proxy.pid"; kill_pidfile "$STATE/tunnel.pid"
   nohup node "$V/vm/proxy.mjs" "$PROXY_PORT" > "$STATE/proxy.log" 2>&1 < /dev/null &
@@ -259,11 +321,102 @@ stop_proxy() {
   kill_pidfile "$STATE/tunnel.pid"; kill_pidfile "$STATE/proxy.pid"
 }
 
+# --- Windows guest ---------------------------------------------------------------------------------------------------
+
+# PowerShell over SSH (the toolkit's vmssh: an inline command, or a script on stdin with -), and the same in rdmtest's
+# desktop session (wdesk [<timeout s> [<PowerShell run after it over SSH, whatever the job did>]], script on stdin): SSH runs in session 0, where UI Automation sees no window.
+wps() { VM_NO_SHARE=1 "$V/vm/vmssh" "$@"; }
+wdesk() {
+  local job
+  job=$(base64 | tr -d '\n')
+  { cat "$V/vm/win-desktop.ps1"
+    printf '\nInvoke-InDesktop -TimeoutSeconds %s -Script ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("%s")))\n%s\nexit $DesktopExit\n' \
+      "${1:-120}" "$job" "${2:-}"
+  } | wps -
+}
+# Copies a folder of this Mac's into the guest, replacing <guest dir> (no rsync there: tar, scp, tar).
+win_copy_dir() {
+  local src=$1 dest=$2 tmp
+  tmp=$(mktemp -t dpm-vm-copy)
+  COPYFILE_DISABLE=1 tar -C "$src" -cf "$tmp" . || { rm -f "$tmp"; return 1; }
+  scp -q "${SCP_OPTS[@]}" "$tmp" "$VM_USER@$VM_SSH_HOST:dpm-vm-copy.tar" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  wps "\$d = $(psq "$dest"); Remove-Item \$d -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force \$d | Out-Null
+tar.exe -xf \"\$HOME\\dpm-vm-copy.tar\" -C \$d; \$c = \$LASTEXITCODE; Remove-Item \"\$HOME\\dpm-vm-copy.tar\"; exit \$c"
+}
+win_state_exists() { wps 'if (Test-Path "$env:TEMP\TestAutoE2E.Probe\state.json") { exit 0 }; exit 1' > /dev/null 2>&1; }
+psq() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
+
+# The probe verbs on desktop-probe.ps1, with this launcher's options turned into its parameters. Values travel by file,
+# which the probe deletes on reading: --value as plain text, --secret and --secret-user as secrets (never printed).
+probe_windows() {
+  local verb=$1 a=() files=() f timeout=30 tmp ps root= cleanup=
+  shift
+  case "$verb" in
+    menu)
+      [[ " $* " == *" --extras "* ]] || die "DPM has no menu bar on Windows: menu --extras is the tray icon's menu"
+      verb=tray ;;
+    windows) die "'windows' is not available on Windows: tree shows DPM's window and its popups" ;;
+    pid)
+      wps '$s = "$env:TEMP\TestAutoE2E.Probe\state.json"; if (-not (Test-Path $s)) { "no probed DPM"; exit 1 }
+$p = (Get-Content $s -Raw | ConvertFrom-Json).ProcessId; if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $p } else { "DPM (pid $p) is not running"; exit 1 }'
+      return ;;
+  esac
+  # Parameter names go in as they are, every value quoted: a value may start with a dash.
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --id) a+=(-Id "$(psq "$2")"); shift ;;
+      --name) a+=(-Name "$(psq "$2")"); shift ;;
+      --type) a+=(-Type "$(psq "$2")"); shift ;;
+      --in) a+=(-In "$(psq "$2")"); shift ;;
+      --index) a+=(-Index "$(psq "$2")"); shift ;;
+      --depth) a+=(-Depth "$(psq "$2")"); shift ;;
+      --exe) a+=(-Exe "$(psq "$2")"); shift ;;
+      --from) a+=(-From "$(psq "$2")"); shift ;;
+      --out) a+=(-Out "$(psq "$2")"); shift ;;
+      --timeout) a+=(-TimeoutSeconds "$(psq "$2")"); timeout=$2; shift ;;
+      --session) die "--session is not available on Windows: pid, log, browser-login and deploy read the default session" ;;
+      --ids-only) a+=(-IdsOnly) ;;
+      --shot) a+=(-Shot) ;;
+      --full-size) a+=(-FullSize) ;;
+      --extras) ;;
+      --value)
+        tmp=$(mktemp); chmod 600 "$tmp"; printf '%s' "$2" > "$tmp"
+        f=$(file_to_guest "$tmp") || { rm -f "$tmp"; exit 1; }
+        rm -f "$tmp"; files+=("$f"); a+=(-ValueFile "$(psq "$f")" -ValueIsPlain); shift ;;
+      --secret | --secret-user)
+        [ $# -ge 2 ] || die "$1 needs an account"
+        f=$(account_to_guest "$2" "$([ "$1" = --secret ] && echo password || echo username)") || exit 1
+        files+=("$f"); a+=(-ValueFile "$(psq "$f")"); shift ;;
+      *) a+=("$(psq "$1")") ;;
+    esac
+    shift
+  done
+  ps="& $(psq "$GUEST_PROBE") $verb"
+  # start: a fresh, empty data root unless --from names a signed-in one (as dpm-qa.ps1 does). The probe starts DPM on a
+  # copy of it, so it goes once the probe returns.
+  if [ "$verb" = start ] && [[ " ${a[*]-} " != *" -From "* ]]; then
+    root="dpm-vm-empty-$(uuidgen | tr -d - | cut -c1-8)"
+    ps="New-Item -ItemType Directory (Join-Path \$env:TEMP '$root') | Out-Null
+$ps -From (Join-Path \$env:TEMP '$root')"
+    [ "$timeout" -lt 120 ] && timeout=120
+  fi
+  [ ${#a[@]} -gt 0 ] && ps="$ps ${a[*]}"
+  # Over SSH after the job, whatever it did: the value files the probe did not read (it failed first, or there was no
+  # desktop session to run it in) and the empty data root.
+  for f in ${files[@]+"${files[@]}"}; do cleanup="$cleanup${cleanup:+, }$(psq "$f")"; done
+  [ -n "$root" ] && cleanup="$cleanup${cleanup:+, }(Join-Path \$env:TEMP '$root')"
+  [ -n "$cleanup" ] && cleanup="Remove-Item $cleanup -Recurse -Force -ErrorAction SilentlyContinue"
+  printf '%s\n' "\$ErrorActionPreference = 'Stop'" "$ps" | wdesk $((timeout + 60)) "$cleanup"
+}
+
 # --- commands ------------------------------------------------------------------------------------------------------
 
 cmd_up() {
   [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || die "the VMs need an Apple silicon Mac"
-  for t in tart node rsync; do command -v "$t" > /dev/null || die "$t is not installed (README.md, one-time setup)"; done
+  local tools="tart node rsync"
+  [ "$TARGET" = windows ] && tools="qemu-system-aarch64 node"
+  for t in $tools; do command -v "$t" > /dev/null || die "$t is not installed (README.md, one-time setup)"; done
   # A clone of the base image, which holds the probe's grants.
   [ -d "$D" ] || vmt init "$D" "$WT" --product rdm --target "$TARGET" || die "vmt init failed"
   # --keep: no idle power-off, which would cut the proxy tunnel mid-session.
@@ -274,11 +427,12 @@ cmd_up() {
   # The base gives the grants. Linux's one grant needs no person, so a base made before it still gets it here.
   if [ "$TARGET" = linux ] && ! check_grants > /dev/null; then probe request; fi
   check_grants || true
-  echo "ready: VM $VM_USER@$VM_SSH_HOST ($D); next: dpm-desktop-vm$([ "$TARGET" = linux ] && echo " --linux") deploy, then start"
+  echo "ready: VM $VM_USER@$VM_SSH_HOST ($D); next: dpm-desktop-vm$([ "$TARGET" != macos ] && echo " --$TARGET") deploy, then start"
 }
 
 cmd_grant() {
   load_env
+  [ "$TARGET" = windows ] && { echo "Windows: UI Automation needs no grant."; return; }
   probe request
   [ "$TARGET" = linux ] && return
   cat << 'EOF'
@@ -294,12 +448,20 @@ cmd_deploy() {
   load_env
   mkdir -p "$STATE"
   echo "building DPM (self-contained, Debug) into $PUBLISH ..."
-  # The runtime ships with the build (the macOS VM has no .NET). Not AOT: a Debug build is quicker to iterate on, and
+  # The runtime ships with the build (the macOS VM has no .NET, the Windows one runs no SDK build). Not AOT: a Debug build is quicker to iterate on, and
   # an AOT build for Linux cannot be made on a Mac.
   if ! dotnet publish "$WT/DPM/src/DPM.Desktop" -c Debug -r "$RID" --self-contained -p:PublishAot=false \
     -o "$PUBLISH" > "$STATE/publish.log" 2>&1; then
     grep -E ' error |error [A-Z]+[0-9]+' "$STATE/publish.log" | sort -u | head -20
     die "the build failed (log: $STATE/publish.log)"
+  fi
+  if [ "$TARGET" = windows ]; then
+    # A running DPM locks its files: stop it first, the probed one and any other.
+    if win_state_exists; then probe stop; fi
+    wps "Get-Process 'Devolutions Password Manager' -ErrorAction SilentlyContinue | Stop-Process -Force" > /dev/null
+    win_copy_dir "$PUBLISH" "$GUEST_DPM" || die "copying DPM into the VM failed"
+    echo "deployed: $GUEST_DPM in the VM"
+    return
   fi
   if gssh "[ -f '$GUEST_PROBE_CACHE/default/state.json' ]"; then probe stop; fi
   # On the VM's own disk: started from the shared folder, DPM takes minutes to open.
@@ -309,6 +471,12 @@ cmd_deploy() {
 
 cmd_start() {
   load_env
+  if [ "$TARGET" = windows ]; then
+    wps "if (Test-Path '$GUEST_DPM\\$EXE_NAME.exe') { exit 0 }; exit 1" > /dev/null ||
+      die "no DPM in the VM yet: run 'dpm-desktop-vm --windows deploy'"
+    probe start --exe "$GUEST_DPM\\$EXE_NAME.exe" "$@"
+    return
+  fi
   gssh "[ -x '$GUEST_DPM/$EXE_NAME' ]" || die "no DPM in the VM yet: run 'dpm-desktop-vm deploy'"
   probe start --exe "$GUEST_DPM/$EXE_NAME" "$@"
 }
@@ -317,9 +485,17 @@ cmd_screenshot() {
   load_env
   local reply remote local_png
   reply=$(probe screenshot "$@") || { echo "$reply" >&2; exit 1; }
-  remote=$(echo "$reply" | grep -Eo '/[^ ]+\.png' | tail -1)
   mkdir -p "$STATE/shots"
   local_png="$STATE/shots/$(date +%Y%m%d-%H%M%S).png"
+  if [ "$TARGET" = windows ]; then
+    remote=$(echo "$reply" | tr -d '\r' | grep -Eo '[A-Za-z]:\\[^ ]+\.png' | tail -1)
+    [ -n "$remote" ] || die "no screenshot path in the probe's reply: $reply"
+    scp -q "${SCP_OPTS[@]}" "$VM_USER@$VM_SSH_HOST:/$(echo "$remote" | tr '\\' /)" "$local_png" || die "copying the screenshot back failed"
+    wps "Remove-Item $(psq "$remote")" > /dev/null
+    echo "screenshot: $local_png"
+    return
+  fi
+  remote=$(echo "$reply" | grep -Eo '/[^ ]+\.png' | tail -1)
   scp -q "${SCP_OPTS[@]}" "$VM_USER@$VM_SSH_HOST:$remote" "$local_png" || die "copying the screenshot back failed"
   gssh "rm -f '$remote'"
   echo "screenshot: $local_png"
@@ -329,6 +505,12 @@ cmd_log() {
   load_env
   local root
   root=$(guest_data_root) || die "no DPM started by dpm-desktop-vm"
+  if [ "$TARGET" = windows ]; then
+    wps "\$log = Get-ChildItem $(psq "$root\\logs") -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+if (-not \$log) { 'No log under $root\\logs yet.'; exit 1 }
+\"== \$(\$log.FullName)\"; Get-Content \$log.FullName -Tail ${1:-80}"
+    return
+  fi
   gssh "root='$root'
     log=\$(ls -t \"\$root\"/logs/dpm.log* 2> /dev/null | head -1); [ -n \"\$log\" ] || { echo \"No log under \$root/logs yet.\"; exit 1; }
     echo \"== \$log\"; tail -n ${1:-80} \"\$log\""
@@ -352,9 +534,18 @@ cmd_browser_login() {
   command -v pwsh > /dev/null || die "PowerShell 7 is needed for the browser sign-in (brew install powershell)"
   load_env
   root=$(guest_data_root) || die "no DPM started by dpm-desktop-vm"
+  if [ "$TARGET" = windows ]; then
+    url=$(wps "\$f = $(psq "$root\\automation\\browser-requests.txt")
+for (\$i = 0; \$i -lt 60 -and -not ((Test-Path \$f) -and (Get-Item \$f).Length); \$i++) { Start-Sleep 1 }
+if (-not ((Test-Path \$f) -and (Get-Item \$f).Length)) { exit 1 }
+Get-Content \$f | Where-Object { \$_ } | Select-Object -Last 1
+Get-Content \$f | Add-Content \"\$f.used\"; Remove-Item \$f" | tr -d '\r') ||
+      die "DPM has not asked for a browser yet (nothing in its automation/browser-requests.txt after 60 s)"
+  else
   url=$(gssh "f='$root/automation/browser-requests.txt'; for i in \$(seq 1 60); do [ -s \"\$f\" ] && break; sleep 1; done
     [ -s \"\$f\" ] || exit 1; grep . \"\$f\" | tail -1; cat \"\$f\" >> \"\$f.used\"; rm -f \"\$f\"") ||
     die "DPM has not asked for a browser yet (nothing in its automation/browser-requests.txt after 60 s)"
+  fi
   user_file=$(account_to_file "$spec" username) || exit 1
   pw_file=$(account_to_file "$spec" password) || { rm -f "$user_file"; exit 1; }
   pwsh -NoProfile -File "$WT/DPM/tools/qa/browser-login.ps1" -Url "$url" -User "$(cat "$user_file")" -PasswordFile "$pw_file" \
@@ -366,10 +557,11 @@ cmd_browser_login() {
 
 cmd_status() {
   local p
-  for p in proxy tunnel; do
+  [ "$TARGET" = windows ] && echo "proxy: none (Windows)"
+  for p in $([ "$TARGET" = windows ] || echo proxy tunnel); do
     if [ -f "$STATE/$p.pid" ] && kill -0 "$(cat "$STATE/$p.pid")" 2> /dev/null; then echo "$p: running"; else echo "$p: stopped"; fi
   done
-  if [ -f "$D/vm/vm.env" ] && load_env && gssh true 2> /dev/null; then
+  if [ -f "$D/vm/vm.env" ] && load_env && gssh 'exit 0' 2> /dev/null; then
     echo "vm: $VM_USER@$VM_SSH_HOST ($D)"
     probe pid > /dev/null 2>&1 && echo "dpm: running (pid $(probe pid))" || echo "dpm: not started"
   else
@@ -380,7 +572,9 @@ cmd_status() {
 cmd_down() {
   if [ -f "$D/vm/vm.env" ]; then
     load_env
-    if gssh "[ -f '$GUEST_PROBE_CACHE/default/state.json' ]" 2> /dev/null; then probe stop; fi
+    if [ "$TARGET" = windows ]; then
+      if win_state_exists; then probe stop; fi
+    elif gssh "[ -f '$GUEST_PROBE_CACHE/default/state.json' ]" 2> /dev/null; then probe stop; fi
   fi
   stop_proxy
   vmt down "$D"
@@ -400,7 +594,7 @@ case "${1:-}" in
   ssh) shift; load_env; gssh "$@" ;;
   screen) vmt show "$D" ;;
   down) cmd_down ;;
-  tree | find | invoke | set | show | focus | click | type | key | menu | idle | windows | pid | stop | attach)
+  tree | find | invoke | set | show | focus | click | type | key | menu | idle | windows | pid | stop | attach | headings)
     verb=$1; shift; load_env; probe "$verb" "$@" ;;
   "" | -h | --help | help) sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command '$1' (dpm-desktop-vm help)" ;;

@@ -1,15 +1,16 @@
-# The DPM browser extension in a macOS or Linux VM
+# The DPM browser extension in a macOS, Linux or Windows VM
 
-`dpm-vm` starts a throwaway macOS or Linux (Ubuntu) VM on your Mac with Remote Desktop Manager and a browser running the
-DPM extension (Chrome for Testing and Firefox; on macOS also Safari), and opens tunnels so the extension's automation
-scripts (`DPMBrowserExtension/automation` in the RDM repo) and MCP browsers on the Mac drive that browser. Use it to:
+`dpm-vm` starts a throwaway macOS, Linux (Ubuntu) or Windows 11 VM on your Mac with Remote Desktop Manager and a browser
+running the DPM extension (Chrome for Testing and Firefox; on macOS also Safari), and opens tunnels so the extension's
+automation scripts (`DPMBrowserExtension/automation` in the RDM repo) and MCP browsers on the Mac drive that browser.
+Use it to:
 
-- test the extension against RDM (native messaging, association) on a clean macOS or Linux;
+- test the extension against RDM (native messaging, association) on a clean macOS, Linux or Windows;
 - run the automation setups (`--vm`) and the real toolbar popup in a browser that isn't yours;
 - test Safari and Firefox builds without touching the browsers on your Mac.
 
-**An Apple silicon Mac only** (Apple's Virtualization framework, through [tart](https://tart.run)). Apple's licence
-allows two macOS VMs at a time per Mac.
+**An Apple silicon Mac only** (Apple's Virtualization framework, through [tart](https://tart.run), for macOS and Linux;
+QEMU for Windows 11 ARM64). Apple's licence allows two macOS VMs at a time per Mac.
 
 ## Requirements: vm-toolkit
 
@@ -47,31 +48,34 @@ dpm-vm safari [<url>]     # macOS: Safari with dist/safari in a signed app (safa
 dpm-vm status | ssh [cmd] | show | keep-active
 dpm-vm down               # stops all of it; the VM's disk is deleted
 dpm-vm --linux <command>  # the same in the Linux VM (or DPM_VM_TARGET=linux); no safari there
+dpm-vm --windows <command> # the same in the Windows VM (or DPM_VM_TARGET=windows); no safari there
 ```
 
-| | macOS (default) | Linux (`--linux`) |
-|---|---|---|
-| VM folder (`DPM_VM_DIR`) | `<vm root>/mcp/dpm` | `<vm root>/mcp/dpm-linux` |
-| Chrome's CDP on the Mac (`DPM_CDP_PORT`) | `127.0.0.1:19333` | `127.0.0.1:19334` |
-| Mac proxy (`DPM_PROXY_PORT`) | `:18080` | `:18081` |
-| Firefox | BiDi `19222`, Marionette `12828` (same numbers in the VM) | the same ports: one VM's Firefox at a time |
-| Safari's WebDriver (macOS only) | `127.0.0.1:14444` | |
+| | macOS (default) | Linux (`--linux`) | Windows (`--windows`) |
+|---|---|---|---|
+| VM folder (`DPM_VM_DIR`) | `<vm root>/mcp/dpm` | `<vm root>/mcp/dpm-linux` | `<vm root>/mcp/dpm-windows` |
+| Chrome's CDP on the Mac (`DPM_CDP_PORT`) | `127.0.0.1:19333` | `127.0.0.1:19334` | `127.0.0.1:19335` |
+| Mac proxy (`DPM_PROXY_PORT`) | `:18080` | `:18081` | none: QEMU's network already leaves from the Mac |
+| Firefox | BiDi `19222`, Marionette `12828` (same numbers in the VM) | the macOS ports: one of the two Firefoxes at a time | BiDi `19223`, Marionette `12829` |
+| Safari's WebDriver (macOS only) | `127.0.0.1:14444` | | |
 
-The two VMs have their own folders and ports, so both can run at once (their Firefox tunnels share ports, so one Firefox at a time). Scripts on the Mac then:
+The VMs have their own folders and ports, so all three can run at once, Firefox aside (table). Scripts on the Mac then:
 - `chromium.connectOverCDP("http://127.0.0.1:19333")`; the automation setups with `--vm` (`pnpm automation dvls --vm`)
-  attach there, `DPM_CDP_URL=http://127.0.0.1:19334` for the Linux one;
+  attach there, and with `DPM_VM_TARGET=linux` or `windows` beside `--vm` to that VM's (`automation/lib/vm.ts` holds
+  the ports);
 - `DPM_BROWSER=firefox` or `DPM_BROWSER=safari` with `--vm` for the other browsers; `firefox-mcp-dpm.mjs --vm` attaches
-  the Firefox MCP to the VM's Firefox.
+  the Firefox MCP to the VM's Firefox (the Windows VM's with `DPM_VM_TARGET=windows`).
 
 Options: `up --no-rdm`, `up --ext <path in the worktree>` (default `DPMBrowserExtension/dist/chrome-mv3`);
 `DPM_EXT_DIR=<absolute path>` loads a build from anywhere (another worktree's, a QA release's), `DPM_FIREFOX_EXT_DIR`
-and `DPM_SAFARI_DIR` likewise; `DPM_FIREFOX_APP` (macOS) or `DPM_FIREFOX_TARBALL` (Linux) puts another Firefox in;
+and `DPM_SAFARI_DIR` likewise; `DPM_FIREFOX_APP` (macOS), `DPM_FIREFOX_TARBALL` (Linux) or `DPM_FIREFOX_INSTALLER`
+(Windows) puts another Firefox in, `DPM_CFT_ZIP` (Windows) another Chrome for Testing;
 `DPM_VM_KEEP_ACTIVE=0` at `up` lets the VM go idle (to test the extension's idle sign-out). The VM keeps the worktree it was first started with until `dpm-vm down`;
 the extension builds are copied in at each start, so they can come from any worktree.
 
-Before `up`: build RDM for the target in the shared worktree (`vmt init <dir> <worktree> --product rdm --target macos`,
-then `vmt guest <dir> build`, or any RDM VM folder of that worktree), and the extension (`pnpm build`, `pnpm safari-vite`
-for Safari, `TARGET=firefox ./node_modules/.bin/vite build` for Firefox).
+Before `up`: build RDM for the target in the shared worktree (`vmt init <dir> <worktree> --product rdm --target macos`
+or `windows`, then `vmt guest <dir> build`, which builds on the Mac; or any RDM VM folder of that worktree), and the
+extension (`pnpm build`, `pnpm safari-vite` for Safari, `TARGET=firefox ./node_modules/.bin/vite build` for Firefox).
 
 ## How it works
 
@@ -92,6 +96,39 @@ for Safari, `TARGET=firefox ./node_modules/.bin/vite build` for Firefox).
    files), and Chrome for Testing started headed with CDP on `9333`, profile `~/cft-profile`, the proxy, and the
    extension loaded unpacked (branded Chrome ignores `--load-extension`). Its ID is the store build's
    (`neimonjjffhehnojilepgfejkneaidmo`, from the manifest key), which RDM's manifest already allows.
+
+### Windows
+
+The Windows VM is the toolkit's Windows 11 ARM64 image on QEMU ([vm-setup.md](../../../references/vm-setup.md)), with
+the WARP root in the machine's trusted roots. `up` differs from the steps above in these ways:
+
+- **No proxy.** QEMU's user network sends the guest's traffic from the Mac's own sockets, which WARP carries: github.com,
+  devolutions.net and the lab DVLS answer directly. One SSH tunnel carries the CDP port (`-L`).
+- **The desktop session.** SSH lands in Windows' session 0, which has no desktop. RDM starts through the RDM target's
+  `launch.ps1`; Chrome and Firefox through the toolkit's `scripts/vm/win-desktop.ps1`, which runs a script in
+  `rdmtest`'s signed-in session as an Interactive scheduled task (`conhost --headless`: no console window steals the
+  focus).
+- **Chrome for Testing** for win64 (Google publishes none for Windows ARM64; Windows 11 runs it under x64 emulation), at
+  the version of Playwright's build on the Mac. Downloaded once into `<vm root>/windows/dpm-cache/`, unpacked as
+  `~\cft` in each new VM. It reads native messaging hosts from Chrome's own registry key, where RDM registers its host
+  at start: no copy into the profile.
+- **Chrome runs with `--no-sandbox`.** Sandboxed under x64 emulation, about one new Chrome process in four crashed
+  (`0xc0000008` in `ntdll`), and with it the tab a script had just opened ("Target crashed"); without the sandbox, 48
+  setups in a row passed, the first one after `up` included.
+- **Firefox**: Mozilla's Windows ARM64 installer, downloaded on the first `dpm-vm --windows firefox` and installed
+  silently as `~\firefox`. Its prefs are the macOS ones; enterprise roots reads the Windows store, which holds WARP's.
+- **Copies** go as a tar over `scp` (the guest has no rsync): the extension builds into `~\ext` and `~\ext-firefox`.
+- **Keep-active** taps Ctrl: five Shift taps open Windows' Sticky Keys prompt.
+- **Restarts** stop the browser by force, so Chrome starts with `--hide-crash-restore-bubble` and Firefox without its
+  session restore.
+- **RDM's options.** RDM keeps them beside its exe, in the worktree on this Mac. When the base holds
+  `~\dpm-rdm-config` (the optional step below), `up` sets `RDM_CONFIG_PATH` to it in that VM before it starts RDM
+  (not with `--no-rdm`), so RDM's side of the pairing comes from the base like the browsers' side; other products'
+  VMs keep the worktree's options.
+
+Without the optional step, each new VM starts on fresh profiles in HTTP mode. **Pair** each browser with RDM: Settings >
+Remote Desktop Manager > Advanced > Communication mode = **Native messaging**, then popup > Remote Desktop Manager >
+Associate and **Yes** in RDM (over VNC). Paired when the popup opens on RDM's workspace with no Associate step.
 
 ## Optional setup step: add the DPM pieces to your base image
 
@@ -136,6 +173,31 @@ After a macOS upgrade of `base` ([vm-setup-macos.md](../../../references/vm-setu
 macOS in base"), all of the above survived 26.6.2 to 27.2.1, but check Safari's remote automation and the probe's
 grants.
 
+### Windows
+
+| What | How | Why |
+|---|---|---|
+| Chrome for Testing in `~\cft`, `~\cft-profile` (pinned, Native messaging, associated) | from a clone, below | no download in each VM; clones open the popup on the RDM workspace |
+| Firefox in `~\firefox`, `~\ff-profile` (Native messaging, associated) | from a clone, below | no install in each VM; the temporary add-on goes at each restart, its `storage.local` stays |
+| RDM's options in `~\dpm-rdm-config` | from a clone, below | RDM's side of the pairing; `dpm-vm` points RDM there (`RDM_CONFIG_PATH`) only when the folder exists |
+
+1. **In a clone**: `dpm-vm --windows up` and `dpm-vm --windows firefox`.
+2. **RDM's options**: copy the worktree's (`RDM/Windows/RemoteDesktopManager/Program/bin/Debug/net10.0-windows*/`
+   `RemoteDesktopManager.*` except the `.exe`, `.dll` and `.json` files, plus `RemoteDesktopManagerLayout.*.xml`) into
+   `~\dpm-rdm-config`, set the user variable `RDM_CONFIG_PATH` to it, then start RDM again
+   (`vmt guest <vm dir> app launch`) and Chrome (`dpm-vm --windows chrome`).
+3. **Pair** both browsers, as at the end of How it works > Windows.
+4. **Pack**: close the browsers and RDM cleanly from the desktop session (Chrome: CDP `Browser.close`; Firefox and RDM:
+   their window's close, then RDM's Exit), delete the browsers' caches, and `tar.exe -cf` the five folders. Then
+   `dpm-vm --windows down`.
+5. **Into `base`**: stop every Windows VM, `chmod u+w` on `base.qcow2` and `vars.base.fd`,
+   `golden/start.sh <worktree> --headless`, scp the tar in and `tar.exe -xf` it in `rdmtest`'s home,
+   `shutdown /s /t 0`, and `chmod a-w` again ([vm-setup.md](../../../references/vm-setup.md), step 4). `RDM_CONFIG_PATH`
+   stays unset in `base`: `dpm-vm` sets it in each clone.
+
+Done when a new `dpm-vm --windows up` prints "RDM options: ~\dpm-rdm-config (from the base)" and both popups open on
+RDM's workspace with no Associate step.
+
 ### Linux
 
 | What | How | Why |
@@ -160,9 +222,10 @@ then opens as a tab of the running Chrome. `xdg-utils` itself is in the toolkit'
 | HTTPS errors in the VM (`ERR_CERT_AUTHORITY_INVALID`) | WARP's root isn't trusted in `base` (vm-setup-macos.md section 5; on Linux also NSS: `linux-guest-setup.sh`) |
 | github.com or devolutions.net time out | the proxy tunnel is down (`dpm-vm status`): `dpm-vm up` restarts it |
 | "Manifest is not valid JSON. Can't read file." | Chrome loaded the build from the share mid-rebuild; `dpm-vm chrome` copies it to the VM's disk |
+| Windows: "no desktop session for rdmtest" | autologon stopped at the sign-in screen: `vmt guest <dir> app shot` shows where; `dpm-vm --windows down`, then `up` |
 | A workspace signs out right after sign-in (telemetry `IdleTimeout`) | the keep-active loop isn't running (`dpm-vm status`, `active`): `dpm-vm keep-active` |
 | The popup says "Not associated" on a fresh VM | without the optional base step, associate once per VM. With it: the first open right after `up` races RDM's start, open it again; every time, the association in `base` was lost (redo it with RDM fully loaded) |
-| "native messaging host could not reach Remote Desktop Manager" | RDM isn't running (a crash dialog?): look with `dpm-vm show`, then `dpm-vm up` again |
+| "native messaging host could not reach Remote Desktop Manager" | Windows, in the first minute or two after `up`: RDM is still starting, open the popup again. Otherwise RDM isn't running (a crash dialog?): look with `dpm-vm show`, then `dpm-vm up` again |
 | The extension's service worker isn't found | Chrome stops it ~30 s after the last CDP client leaves; the automation opens the popup page to wake it |
 | `chrome.action.openPopup()`: "Could not find an active browser window" | Chrome isn't in front (RDM is, or Chrome is minimized): focus it, or click its dock icon over VNC on Linux, and retry |
 | A Playwright session doesn't see the toolbar popup | it opened after the connection: connect again |

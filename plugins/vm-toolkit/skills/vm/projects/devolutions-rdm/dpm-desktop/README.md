@@ -1,11 +1,11 @@
-# DPM desktop in a macOS or Linux VM
+# DPM desktop in a macOS, Linux or Windows VM
 
-`dpm-desktop-vm` runs a DPM desktop build in a throwaway macOS or Linux (Ubuntu) VM on your Mac, and drives it from the Mac
-through its accessibility tree: the same automation ids the tests use
-(`DPM/docs/testing/AUTOMATION_IDS.md` in the RDM repo), read and pressed through the macOS accessibility API or
-Linux's AT-SPI rather than by mouse coordinates. Use it to:
+`dpm-desktop-vm` runs a DPM desktop build in a throwaway macOS, Linux (Ubuntu) or Windows 11 VM on your Mac, and drives it
+from the Mac through its accessibility tree: the same automation ids the tests use
+(`DPM/docs/testing/AUTOMATION_IDS.md` in the RDM repo), read and pressed through the macOS accessibility API, Linux's
+AT-SPI or Windows' UI Automation rather than by mouse coordinates. Use it to:
 
-- try a change on a clean macOS or Linux: no installed DPM, no data, no keychain items from your own use;
+- try a change on a clean macOS, Linux or Windows: no installed DPM, no data, no keychain items from your own use;
 - let an agent drive DPM without touching your desktop, your mouse or your DPM;
 - reproduce a bug on a fresh machine and hand someone the exact commands.
 
@@ -13,10 +13,11 @@ Linux's AT-SPI rather than by mouse coordinates. Use it to:
 
 **An Apple silicon Mac only.** The VMs run on Apple's Virtualization framework (through [tart](https://tart.run)),
 which exists only on Apple hardware, and Apple's licence allows two macOS VMs at a time per Mac. The Linux VMs use the
-same tools and need no extra licence.
+same tools and need no extra licence; the Windows VMs run on QEMU, with the toolkit's Windows 11 ARM64 image.
 
-On Windows there is nothing to run: read [How it works](#how-it-works) to know what a Mac teammate or an agent can do
-with it. DPM on Windows is driven the same way (by automation id) by UI Automation directly on the machine.
+On a Windows PC there is nothing to run: read [How it works](#how-it-works) to know what a Mac teammate or an agent can
+do with it. DPM on a Windows PC is driven the same way (by automation id) by UI Automation directly on the machine,
+with `DPM/tools/qa/dpm-qa.ps1`.
 
 ## Requirements: vm-toolkit
 
@@ -49,8 +50,9 @@ one. The plugin brings only the launcher; the RDM repo brings what it runs and w
 - **the build.** `deploy` publishes that worktree's `DPM/src/DPM.Desktop` on the Mac and copies it into the VM, so the
   VM runs the change you are testing.
 - **the utils scripts.** `DPM/tools/qa` holds what drives DPM from the Mac: the QA probe that reads and presses its
-  automation ids (`macos-probe`, built once into `~/Applications`, and `linux-probe`), `browser-login.ps1` that
-  completes the sign-in page DPM hands to a browser, and `dpm-qa.ps1` for the test accounts.
+  automation ids (`macos-probe`, built once into `~/Applications`, and `linux-probe`; on Windows the QA machines' own
+  `TestAutoE2E/tools/desktop-probe.ps1`), `browser-login.ps1` that completes the sign-in page DPM hands to a browser,
+  and `dpm-qa.ps1` for the test accounts.
 
 ## One-time setup (Mac)
 
@@ -217,14 +219,43 @@ dpm-desktop-vm --linux browser-login "https://dvls.example.loc/dvls8"
 dpm-desktop-vm --linux find --id Dpm.Vaults.Root --timeout 90
 ```
 
+## Windows
+
+`dpm-desktop-vm --windows <command>` (or `DPM_VM_TARGET=windows`) does the same in a Windows 11 ARM64 VM, with the same
+automation ids. Its VM folder is `<vm root>/mcp/dpm-windows-<worktree folder>`.
+
+- **One-time setup**: the vm-toolkit's Windows image ([references/vm-setup.md](../../../references/vm-setup.md)), with
+  the WARP root in the machine's trusted roots. Nothing to grant: UI Automation needs no permission, so there is no
+  base step and `grant` does nothing.
+- **The probe** is `TestAutoE2E/tools/desktop-probe.ps1`, the driver `dpm-qa.ps1` uses on a Windows QA machine
+  (Windows PowerShell 5.1, built into the guest). `up` copies it into the VM (`~\dpm-qa-probe`) when it changed.
+- **The desktop session**: SSH lands in Windows' session 0, where UI Automation sees no window. Each probe call runs in
+  `rdmtest`'s signed-in session instead, through the toolkit's `scripts/vm/win-desktop.ps1` (an Interactive scheduled
+  task, with no console window to steal the focus): about 4 s a call.
+- **`deploy`** stops a running DPM first, since Windows locks the files of a running program; the copy is a tar over
+  `scp` into `~\dpm`, since the guest has no rsync.
+- **No proxy**: QEMU's network leaves from the Mac's own sockets, which WARP carries.
+- **What differs**: DPM has no menu bar on Windows (`menu --extras --value Open` is the tray icon's menu), and no
+  `windows` verb; `headings` and `--index <n>` (the nth match of `find`) are Windows only. `click`, `type` and `key` are
+  real input in the VM's session.
+
+```bash
+dpm-desktop-vm --windows up && dpm-desktop-vm --windows deploy && dpm-desktop-vm --windows start
+dpm-desktop-vm --windows invoke --id Dpm.Workspace.Start.Server
+dpm-desktop-vm --windows set --id Dpm.Workspace.Start.Address --value https://dvls.example.loc/dvls8
+dpm-desktop-vm --windows invoke --id Dpm.Workspace.Start.Continue
+dpm-desktop-vm --windows browser-login "https://dvls.example.loc/dvls8"
+dpm-desktop-vm --windows find --id Dpm.Vaults.Root --timeout 90
+```
+
 ## How it works
 
 | Piece | What it does | Why |
 |---|---|---|
 | `vmt` (vm-toolkit) | clones `base` into a VM per worktree, `--keep` so it never idles off | instant APFS clones; nothing kept between VMs |
 | `base` (optional step) | holds the probe and its grants (macOS: Accessibility and Screen Recording; Linux: the session's accessibility switch); without it, each VM gets them from `up` and `grant` | macOS grants can only be given on screen; in `base` they reach every clone, and a macOS update there is granted again in the same session |
-| `deploy` | `dotnet publish -c Debug -r osx-arm64` (or `linux-arm64`) `--self-contained -p:PublishAot=false`, then `rsync` into the VM's `~/dpm` | the macOS VM has no .NET, and an AOT build for Linux can't be made on a Mac; DPM started from the shared folder takes minutes to open (11 s from the VM's disk) |
-| the probe (`DPM/tools/qa/macos-probe`, "DPM QA Probe.app"; `DPM/tools/qa/linux-probe/probe.py`) | reads and acts on DPM's accessibility tree; runs in the VM, started over SSH (`open` on macOS) | started through LaunchServices, macOS checks the probe's own Accessibility grant instead of sshd's |
+| `deploy` | `dotnet publish -c Debug -r osx-arm64` (or `linux-arm64`, `win-arm64`) `--self-contained -p:PublishAot=false`, then `rsync` into the VM's `~/dpm` (Windows: tar over `scp`) | the macOS VM has no .NET, and an AOT build for Linux can't be made on a Mac; DPM started from the shared folder takes minutes to open (11 s from the VM's disk) |
+| the probe (`DPM/tools/qa/macos-probe`, "DPM QA Probe.app"; `DPM/tools/qa/linux-probe/probe.py`; `TestAutoE2E/tools/desktop-probe.ps1`) | reads and acts on DPM's accessibility tree; runs in the VM, started over SSH (`open` on macOS, a scheduled task in the desktop session on Windows) | started through LaunchServices, macOS checks the probe's own Accessibility grant instead of sshd's |
 | the toolkit's `scripts/vm/proxy.mjs` + an `ssh -R` tunnel | an HTTP proxy on the Mac, reached from the VM at `127.0.0.1:3128`: the macOS VM's system proxy, the `http_proxy` DPM starts with on Linux | the VM's traffic leaves from the Mac's own connections, which WARP carries; on macOS DPM (.NET) and its sign-in webview follow the system proxy, on Linux .NET reads only the variables |
 
 Logs and screenshots on the Mac: `<VM folder>/dpm-vm/` (`publish.log`, `proxy.log`, `shots/`).
@@ -238,6 +269,7 @@ Logs and screenshots on the Mac: `<VM folder>/dpm-vm/` (`publish.log`, `proxy.lo
 | "You must install .NET" in the VM | a framework-dependent build was started: use `dpm-desktop-vm deploy`, which bundles the runtime |
 | DPM takes minutes to open | it was started from `/Volumes/My Shared Files/...`; `dpm-desktop-vm start` runs the deployed copy |
 | "Accessibility is not granted to DPM QA Probe" | `base` lacks the grants (never given, a macOS update, or the probe signed with another certificate): one-time setup step 5, then `vmt rm` the VM folder and `dpm-desktop-vm up` again. `dpm-desktop-vm grant` fixes this one VM only |
+| Windows: "no desktop session for rdmtest" | autologon stopped at the sign-in screen: `dpm-desktop-vm --windows vmshot` shows where; `down`, then `up` |
 | Linux: "Accessibility is off in this session" | `dpm-desktop-vm --linux grant` turns it on in this VM; give it to the Linux `base` too ([Linux](#linux)) |
 | VM folders made from the old `dpm-vm-probe` checkpoint don't boot | the checkpoint is gone: `vmt rm` them, `dpm-desktop-vm up` clones `base` |
 | keys or text go nowhere | a macOS dialog in the VM has the keyboard: `dpm-desktop-vm vmshot` shows it, answer it in `dpm-desktop-vm screen` |

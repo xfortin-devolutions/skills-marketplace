@@ -26,13 +26,13 @@ ssh -i $H/id_ed25519 -p 2222 -o UserKnownHostsFile=$H/known_hosts -o StrictHostK
 ```
 Expected: True, a 10.0.x line, True.
 
-## 3. Warm it (recommended: saves ~10 min and first-run dialogs on every QA run)
-Boot the golden image itself, writable, sharing a worktree of master: `$G/start.sh /path/to/master-worktree` (window).
-Then from the Mac (default single-VM mode: port 2222, `$H/qmp.sock`):
+## 3. Warm it (recommended: saves the first-run dialogs on every QA run)
+Build the app on the Mac first (`vmt guest <vm dir> build` on any Windows VM folder of that worktree): the guest only
+runs it, so its NuGet cache needs no filling. Boot the golden image itself, writable, sharing that worktree:
+`$G/start.sh /path/to/worktree` (window). Then from the Mac (default single-VM mode: port 2222, `$H/qmp.sock`):
 ```
 S=<skill dir>/scripts/vm; P=<definitions>/<product>/targets/windows   # vmt products prints <definitions>
 python3 $S/vm.py wait-ssh
-$S/vmssh - < $P/build.ps1            # fills the guest's NuGet cache (~10-15 min the first time)
 $S/vmssh - < $P/launch.ps1           # launch the app once
 ```
 In the window, go through each product's first-run dialogs the way a fresh user would (skip sign-in/registration), so

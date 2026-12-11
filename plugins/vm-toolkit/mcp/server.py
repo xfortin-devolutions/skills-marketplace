@@ -22,7 +22,7 @@ LOG_TAIL = 80
 
 INSTRUCTIONS = """Throwaway VMs of a product's target OS (Windows 11 ARM64 on QEMU; macOS and Ubuntu Linux on tart, the `macos` and `linux` targets), on the machine this server runs on.
 Start with vm_products on the repo or worktree, then vm_up the worktree (the VM shares it live as R:), and build and
-test in it with vm_build / vm_test (in the guest, or on the host for a target that cross-compiles when the host allows it; run no build yourself). vm_app_launch starts the built app in the
+test in it with vm_build / vm_test (vm_build builds on this host for a target that cross-compiles; a build in the guest is the last resort: 30+ min over the share, so when vm_build says it fell back to the guest, fix the reason on the host or ask the user; run no build yourself). vm_app_launch starts the built app in the
 guest's desktop; vm_screenshot, vm_click, vm_type, vm_key, vm_scroll and vm_drag drive it (vm_wait while it loads), and vm_record_start / vm_caption /
 vm_record_stop make a demo video of it. A macOS VM only runs what this host built: the worktree is at
 /Volumes/My Shared Files/wt ($R), vm_run takes bash, Command is cmd in vm_key, and it has no tests. A Linux VM (Ubuntu,
@@ -349,7 +349,7 @@ TOOLS = {
                                    "of the product's image: its sign-ins and setup are there. A VM that took a checkpoint "
                                    "starts from it anyway."}},
               ["worktree"], t_up),
-    "vm_build": ("Build the shared worktree with the product's build script: on this host when the target cross-compiles and the host allows it (VM_HOST_BUILD=yes; no VM needed), else in the guest. Can take many minutes.",
+    "vm_build": ("Build the shared worktree with the product's build script: on this host when the target cross-compiles and the host allows it (VM_HOST_BUILD=yes; no VM needed), else in the guest, which is the last resort (30+ min over the share): when it says why it fell back, fix that on the host or ask the user. Can take many minutes.",
                  {"name": NAME, "project": {"type": "string", "description": "One project; default what the target builds."},
                   "clean": {"type": "boolean", "description": "Delete the worktree's ignored files (bin/, obj/) first."}},
                  ["name"], t_build),

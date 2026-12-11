@@ -1,8 +1,8 @@
 #!/bin/bash
-# dpm-vm: a throwaway macOS or Linux VM with Chrome for Testing + the DPM extension (and RDM), driven from the Mac.
-# Run it from inside a Devolutions/RDM checkout (or set DPM_WT): the VM shares that worktree, and RDM runs from it.
+# dpm-vm: a throwaway macOS, Linux or Windows VM with Chrome for Testing + the DPM extension (and RDM), driven from the
+# Mac. Run it from inside a Devolutions/RDM checkout (or set DPM_WT): the VM shares that worktree, and RDM runs from it.
 #
-#   dpm-vm [--linux | --target macos|linux] <command>      (or DPM_VM_TARGET=linux; default macos)
+#   dpm-vm [--linux | --windows | --target macos|linux|windows] <command>   (or DPM_VM_TARGET=...; default macos)
 #
 #   dpm-vm up [--no-rdm] [--ext <path in worktree>]   (DPM_EXT_DIR=<abs path> loads another build, e.g. a worktree's)
 #     start VM, proxy, tunnels, RDM, Chrome; print the CDP endpoint
@@ -15,7 +15,8 @@
 #   dpm-vm firefox                                    Firefox with the extension (DPM_FIREFOX_EXT_DIR, default dist/firefox
 #                                                     beside the Chrome build), BiDi 19222 + Marionette 12828 tunnelled for
 #                                                     the scripts' --vm and the firefox-dpm launcher's --vm (the same ports
-#                                                     for both targets: one VM's Firefox at a time)
+#                                                     for macOS and Linux: one of their Firefoxes at a time; Windows: BiDi
+#                                                     19223 + Marionette 12829)
 #   dpm-vm status                                     what is running
 #   dpm-vm ssh [cmd]                                  shell (or a command) in the VM
 #   dpm-vm show                                       open the VM's screen (Screen Sharing / TigerVNC)
@@ -23,8 +24,9 @@
 #   dpm-vm keep-active                                (re)start the keep-active loop
 #
 # Each target has its own VM folder and ports, so a macOS and a Linux VM can run side by side:
-#   macos: <vm root>/mcp/dpm,       CDP 127.0.0.1:19333, Mac proxy :18080
-#   linux: <vm root>/mcp/dpm-linux, CDP 127.0.0.1:19334, Mac proxy :18081
+#   macos:   <vm root>/mcp/dpm,         CDP 127.0.0.1:19333, Mac proxy :18080
+#   linux:   <vm root>/mcp/dpm-linux,   CDP 127.0.0.1:19334, Mac proxy :18081
+#   windows: <vm root>/mcp/dpm-windows, CDP 127.0.0.1:19335, no proxy (QEMU's network already leaves from the Mac)
 #
 # While up, a Shift tap over VNC every minute keeps the VM's user active: CDP input does not count, and the extension
 # signs out a workspace whose idle timeout has passed (chrome.idle reads the OS idle time). DPM_VM_KEEP_ACTIVE=0 at
@@ -38,6 +40,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TARGET=${DPM_VM_TARGET:-macos}
 case "${1:-}" in
   --linux) TARGET=linux; shift ;;
+  --windows) TARGET=windows; shift ;;
   --macos) TARGET=macos; shift ;;
   --target) TARGET=${2:-}; shift 2 ;;
 esac
@@ -58,7 +61,14 @@ case "$TARGET" in
     # RDM Linux built on the Mac, run from the share (/mnt/wt in the guest).
     RDM_APP=/mnt/wt/RDM/Linux/RemoteDesktopManager/Clients/RemoteDesktopManager/bin/LINUX/Debug/net10.0/linux-arm64/RemoteDesktopManager
     ;;
-  *) echo "dpm-vm: unknown target '$TARGET' (macos or linux)" >&2; exit 1 ;;
+  windows)
+    # QEMU's user network sends the guest's traffic from the Mac's own sockets, which WARP carries: no proxy. The
+    # guest's shell is PowerShell; GHOME is its account's home.
+    D_NAME=dpm-windows CDP_DEFAULT=19335 PROXY_DEFAULT=
+    GHOME='C:\Users\rdmtest'
+    WIN_NMH_KEY='HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.devolutions.rdmnativemessaging'
+    ;;
+  *) echo "dpm-vm: unknown target '$TARGET' (macos, linux or windows)" >&2; exit 1 ;;
 esac
 
 # This script ships in the vm-toolkit (skills/vm/projects/devolutions-rdm/dpm-extension); the worktree is the caller's.
@@ -80,11 +90,39 @@ vmt() { (cd "$WT" && bash "$V/vmt" "$@"); }
 
 load_env() {
   [ -f "$D/vm/vm.env" ] || die "no VM env in $D/vm (is the VM up?)"
+  # The Windows VM's env sets neither the user nor the host nor the shell: drop any a caller exported for a tart VM.
+  unset VM_USER VM_SSH_HOST VM_GUEST_SHELL
   # shellcheck disable=SC1091
   . "$D/vm/vm.env"
-  SSH_OPTS="-i $FACTORY_VM_HOME/id_ed25519 -o UserKnownHostsFile=$VM_KNOWN_HOSTS -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
+  # tart VMs: admin at the VM's address; the Windows VM (QEMU): rdmtest on a port forwarded to 127.0.0.1.
+  GUSER=${VM_USER:-rdmtest} GHOST=${VM_SSH_HOST:-127.0.0.1}
+  SSH_OPTS="-i $FACTORY_VM_HOME/id_ed25519 -o Port=${VM_SSH_PORT:-22} -o UserKnownHostsFile=$VM_KNOWN_HOSTS -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
 }
-gssh() { ssh $SSH_OPTS "admin@$VM_SSH_HOST" "$@"; }
+gssh() { ssh $SSH_OPTS "$GUSER@$GHOST" "$@"; }
+
+# Windows guest: PowerShell (the toolkit's vmssh: an inline command, or a script on stdin with -), and the same in the
+# signed-in desktop session (wdesk [<timeout s>], script on stdin): SSH runs in session 0, where no window shows.
+wps() { VM_NO_SHARE=1 "$V/vm/vmssh" "$@"; }
+wdesk() {
+  local job
+  job=$(base64 | tr -d '\n')
+  { cat "$V/vm/win-desktop.ps1"
+    printf '\nInvoke-InDesktop -TimeoutSeconds %s -Script ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("%s")))\nexit $DesktopExit\n' \
+      "${1:-120}" "$job"
+  } | wps -
+}
+# Copies a folder on the Mac into the Windows guest, replacing <guest dir> (no rsync there: tar, scp, tar).
+win_copy_dir() {
+  local src=$1 dest=$2 tmp
+  tmp=$(mktemp -t dpm-vm-copy)
+  COPYFILE_DISABLE=1 tar -C "$src" -cf "$tmp" . || { rm -f "$tmp"; return 1; }
+  scp -q $SSH_OPTS "$tmp" "$GUSER@$GHOST:dpm-vm-copy.tar" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  wps "\$d = $(psq "$dest"); Remove-Item \$d -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force \$d | Out-Null
+tar.exe -xf \"\$HOME\\dpm-vm-copy.tar\" -C \$d; \$c = \$LASTEXITCODE; Remove-Item \"\$HOME\\dpm-vm-copy.tar\"; exit \$c"
+}
+
+psq() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 
 kill_pidfile() { [ -f "$1" ] && kill "$(cat "$1")" 2> /dev/null; rm -f "$1"; }
 
@@ -92,20 +130,33 @@ start_keep_active() {
   kill_pidfile "$STATE/active.pid"
   [ "${DPM_VM_KEEP_ACTIVE:-1}" = 0 ] && { echo "keep active: off (DPM_VM_KEEP_ACTIVE=0)"; return; }
   mkdir -p "$STATE"
-  nohup bash -c 'while :; do (cd "$1" && bash "$2/vmt" guest "$3" app key shift); sleep 60; done' _ "$WT" "$V" "$D" \
+  # Windows: Ctrl, since five Shift taps open the Sticky Keys prompt.
+  local key=shift
+  [ "$TARGET" = windows ] && key=ctrl
+  nohup bash -c 'while :; do (cd "$1" && bash "$2/vmt" guest "$3" app key "$4"); sleep 60; done' _ "$WT" "$V" "$D" "$key" \
     > "$STATE/active.log" 2>&1 < /dev/null &
   echo $! > "$STATE/active.pid"
-  echo "keep active: Shift tap over VNC every 60 s"
+  echo "keep active: $key tap over VNC every 60 s"
 }
 
 start_proxy_and_tunnel() {
   mkdir -p "$STATE"
   kill_pidfile "$STATE/proxy.pid"; kill_pidfile "$STATE/tunnel.pid"
+  if [ -z "$PROXY_PORT" ]; then
+    # Windows: no proxy, only the Mac's CDP_PORT -> Chrome's 9333 in the VM.
+    nohup ssh $SSH_OPTS -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+      -L "$CDP_PORT":127.0.0.1:9333 "$GUSER@$GHOST" > "$STATE/tunnel.log" 2>&1 < /dev/null &
+    echo $! > "$STATE/tunnel.pid"
+    sleep 2
+    kill -0 "$(cat "$STATE/tunnel.pid")" 2> /dev/null || die "tunnel did not start: $(cat "$STATE/tunnel.log")"
+    echo "tunnel up (Mac :$CDP_PORT -> VM Chrome :9333; no proxy: the VM's traffic already leaves from the Mac)"
+    return
+  fi
   nohup node "$V/vm/proxy.mjs" "$PROXY_PORT" > "$STATE/proxy.log" 2>&1 < /dev/null &
   echo $! > "$STATE/proxy.pid"
   # One SSH process: the VM's 127.0.0.1:3128 -> the Mac's proxy, and the Mac's CDP_PORT -> Chrome's 9333 in the VM.
   nohup ssh $SSH_OPTS -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-    -R 3128:127.0.0.1:"$PROXY_PORT" -L "$CDP_PORT":127.0.0.1:9333 "admin@$VM_SSH_HOST" > "$STATE/tunnel.log" 2>&1 < /dev/null &
+    -R 3128:127.0.0.1:"$PROXY_PORT" -L "$CDP_PORT":127.0.0.1:9333 "$GUSER@$GHOST" > "$STATE/tunnel.log" 2>&1 < /dev/null &
   echo $! > "$STATE/tunnel.pid"
   sleep 2
   kill -0 "$(cat "$STATE/proxy.pid")" 2> /dev/null || die "proxy did not start: $(cat "$STATE/proxy.log")"
@@ -128,6 +179,19 @@ EOF
 }
 
 start_rdm() {
+  if [ "$TARGET" = windows ]; then
+    # RDM keeps its options beside its exe, in the worktree on this Mac. A base with the DPM pieces holds them in
+    # ~\dpm-rdm-config instead, paired with the base's browsers (README.md, optional setup step): RDM_CONFIG_PATH points
+    # RDM there, for this VM only.
+    wps '$c = "$HOME\dpm-rdm-config"; if (Test-Path "$c\RemoteDesktopManager.cfg") { [Environment]::SetEnvironmentVariable("RDM_CONFIG_PATH", $c, "User"); "RDM options: ~\dpm-rdm-config (from the base)" }'
+    # The RDM target's launch.ps1: the Mac-built RDM on R:, in rdmtest's desktop session.
+    vmt guest "$D" app launch > "$STATE/rdm.log" 2>&1 || die "RDM did not launch: $(tail -3 "$STATE/rdm.log")"
+    # RDM registers its native messaging host for Chrome at start (HKCU\...\Google\Chrome\NativeMessagingHosts).
+    wps "for (\$i = 0; \$i -lt 60; \$i++) { if (Test-Path '$WIN_NMH_KEY') { exit 0 }; Start-Sleep 1 }; exit 1" > /dev/null \
+      && echo "RDM running, native messaging host registered" \
+      || echo "warning: RDM's native messaging host was not registered in 60 s (Options > Browser extensions?)"
+    return
+  fi
   if [ "$TARGET" = macos ]; then
     vmt guest "$D" app launch > "$STATE/rdm.log" 2>&1 || die "RDM did not launch: $(tail -3 "$STATE/rdm.log")"
   else
@@ -151,12 +215,40 @@ echo "RDM did not start"; exit 1' | gssh 'bash -s' > "$STATE/rdm.log" 2>&1 || di
 # with DPM_CFT_DIR naming a chrome-linux-arm64 folder (it also sets the AppArmor profile and the NSS roots).
 ensure_cft() {
   local cft
+  if [ "$TARGET" = windows ]; then
+    wps "if (Test-Path \"\$HOME\\cft\\chrome.exe\") { exit 0 }; exit 1" > /dev/null && return 0
+    # Google publishes no Windows ARM64 Chrome for Testing: win64 runs under Windows 11's x64 emulation. The version of
+    # Playwright's build on this Mac (the MCP browsers' Chrome), else the newest stable; downloaded once, kept beside the
+    # VM root's Windows image.
+    local zip=${DPM_CFT_ZIP:-} ver
+    if [ -z "$zip" ]; then
+      ver=$(plutil -extract CFBundleShortVersionString raw \
+        "$(ls -d "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac-arm64/*.app 2> /dev/null | sort -V | tail -1)/Contents/Info.plist" 2> /dev/null)
+      [ -n "$ver" ] || ver=$(curl -fsS https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json |
+        node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).channels.Stable.version))')
+      [ -n "$ver" ] || die "no Chrome for Testing version to download (set DPM_CFT_ZIP=<chrome-win64.zip>)"
+      zip="$(bash "$V/vmt" root)/windows/dpm-cache/chrome-win64-$ver.zip"
+      if [ ! -f "$zip" ]; then
+        mkdir -p "$(dirname "$zip")"
+        echo "downloading Chrome for Testing $ver (win64) ..."
+        curl -fsSL -o "$zip.part" "https://storage.googleapis.com/chrome-for-testing-public/$ver/win64/chrome-win64.zip" \
+          && mv "$zip.part" "$zip" || die "could not download Chrome for Testing $ver for win64"
+      fi
+    fi
+    [ -f "$zip" ] || die "no Chrome for Testing zip at $zip"
+    scp -q $SSH_OPTS "$zip" "$GUSER@$GHOST:cft.zip" || die "could not copy Chrome for Testing to the VM"
+    wps '$ErrorActionPreference = "Stop"; Remove-Item "$HOME\cft", "$HOME\chrome-win64" -Recurse -Force -ErrorAction SilentlyContinue
+tar.exe -xf "$HOME\cft.zip" -C $HOME; if ($LASTEXITCODE) { exit 1 }
+Rename-Item "$HOME\chrome-win64" cft; Remove-Item "$HOME\cft.zip"' || die "could not unpack Chrome for Testing in the VM"
+    echo "Chrome for Testing copied to the VM from $zip (not in base: README.md, optional setup step)"
+    return
+  fi
   if [ "$TARGET" = macos ]; then
     gssh "[ -d '$GHOME/cft/Google Chrome for Testing.app' ]" && return 0
     cft=${DPM_CFT_DIR:-$(ls -d "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac-arm64 2> /dev/null | sort -V | tail -1)}
     [ -d "$cft/Google Chrome for Testing.app" ] \
       || die "no Chrome for Testing in the VM or on this Mac: npx playwright install chromium (in DPMBrowserExtension/), or DPM_CFT_DIR=<chrome-mac-arm64 folder>"
-    rsync -a -e "ssh $SSH_OPTS" "$cft/" "admin@$VM_SSH_HOST:$GHOME/cft/" || die "could not copy Chrome for Testing to the VM"
+    rsync -a -e "ssh $SSH_OPTS" "$cft/" "$GUSER@$GHOST:$GHOME/cft/" || die "could not copy Chrome for Testing to the VM"
     echo "Chrome for Testing copied to the VM from $cft (not in base: README.md, optional setup step)"
   else
     gssh "[ -x '$GHOME/cft/chrome' ]" && return 0
@@ -168,10 +260,11 @@ ensure_cft() {
 
 start_chrome() {
   ensure_cft
+  if [ "$TARGET" = windows ]; then start_chrome_windows; return; fi
   # Copy the build to the VM's own disk: a rebuild empties dist/ and rewrites it, and the VM's view of the shared folder
   # can keep the deleted files ("Manifest is not valid JSON. Can't read file.").
   gssh "pkill -f '$CHROME_PS'" 2> /dev/null; sleep 1
-  rsync -a --delete -e "ssh $SSH_OPTS" "$(ext_dir)/" "admin@$VM_SSH_HOST:$GHOME/ext/" || die "could not copy the extension build to the VM"
+  rsync -a --delete -e "ssh $SSH_OPTS" "$(ext_dir)/" "$GUSER@$GHOST:$GHOME/ext/" || die "could not copy the extension build to the VM"
   echo "extension build copied to the VM from $(ext_dir) (built $(stat -f '%Sm' "$(ext_dir)/manifest.json"))"
   { printf 'EXT=%q\nTARGET=%q\nCHROME_PS=%q\n' "$GHOME/ext" "$TARGET" "$CHROME_PS"
     printf 'M="%s"\n' "$RDM_MANIFEST"
@@ -210,6 +303,44 @@ EOF
   [ -n "$sw" ] && echo "extension: $sw" || echo "warning: no extension service worker after 15 s"
 }
 
+# Windows: the same Chrome, started in rdmtest's desktop session. Native messaging needs no copy here: on Windows,
+# Chrome for Testing reads Chrome's registry key, where RDM registers its host (checked with connectNative).
+start_chrome_windows() {
+  local sw
+  wps "Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like \"\$HOME\\cft\\*\" } | Stop-Process -Force" > /dev/null
+  sleep 1
+  win_copy_dir "$(ext_dir)" "$GHOME\\ext" || die "could not copy the extension build to the VM"
+  echo "extension build copied to the VM from $(ext_dir) (built $(stat -f '%Sm' "$(ext_dir)/manifest.json"))"
+  { cat <<'EOF'
+$ErrorActionPreference = 'Stop'
+$P = "$HOME\cft-profile"
+$ext = "$HOME\ext"
+if (-not (Test-Path "$ext\manifest.json")) { "no extension build at $ext"; exit 1 }
+# New profile: pin the extension to the toolbar (its unpacked ID comes from the manifest key, same as the store build).
+if (-not (Test-Path "$P\Default\Preferences")) {
+    New-Item -ItemType Directory -Force "$P\Default" | Out-Null
+    Set-Content "$P\Default\Preferences" '{"extensions":{"pinned_extensions":["neimonjjffhehnojilepgfejkneaidmo"]}}'
+}
+# --hide-crash-restore-bubble: a restart stops the previous Chrome by force, which it otherwise reports at the next start.
+# --no-sandbox: under x64 emulation, sandboxed, about one new Chrome process in four crashed (0xc0000008 in ntdll),
+# taking the tab a script had just opened with it; unsandboxed, none did in 48 setups. A test browser on a throwaway VM.
+Start-Process "$HOME\cft\chrome.exe" -ArgumentList '--remote-debugging-port=9333', "--user-data-dir=`"$P`"", '--no-first-run',
+    '--no-default-browser-check', '--hide-crash-restore-bubble', '--no-sandbox', "--disable-extensions-except=`"$ext`"", "--load-extension=`"$ext`"", 'about:blank'
+EOF
+  } | wdesk 60 || die "Chrome did not start"
+  for i in $(seq 1 90); do
+    curl -s "http://127.0.0.1:$CDP_PORT/json/version" > /dev/null && break
+    sleep 1
+  done
+  curl -s "http://127.0.0.1:$CDP_PORT/json/version" | grep '"Browser"' || die "Chrome's CDP port did not answer through the tunnel"
+  for i in $(seq 1 20); do
+    sw=$(curl -s "http://127.0.0.1:$CDP_PORT/json/list" | grep -o 'chrome-extension://[a-p]*/background/background.js' | head -1)
+    [ -n "$sw" ] && break
+    sleep 1
+  done
+  [ -n "$sw" ] && echo "extension: $sw" || echo "warning: no extension service worker after 20 s"
+}
+
 cmd_up() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -229,11 +360,11 @@ cmd_up() {
   [ "$WITH_RDM" = 1 ] && start_rdm
   start_chrome
   echo
-  echo "ready ($TARGET): chromium.connectOverCDP(\"http://127.0.0.1:$CDP_PORT\")   VM: admin@$VM_SSH_HOST   screen: $0 --target $TARGET show"
+  echo "ready ($TARGET): chromium.connectOverCDP(\"http://127.0.0.1:$CDP_PORT\")   VM: $GUSER@$GHOST   screen: $0 --target $TARGET show"
 }
 
 cmd_down() {
-  if [ -f "$D/vm/vm.env" ]; then load_env; gssh "pkill -f '$CHROME_PS'" 2> /dev/null; fi
+  if [ -f "$D/vm/vm.env" ] && [ "$TARGET" != windows ]; then load_env; gssh "pkill -f '$CHROME_PS'" 2> /dev/null; fi
   kill_pidfile "$STATE/tunnel.pid"; kill_pidfile "$STATE/proxy.pid"; kill_pidfile "$STATE/active.pid"
   kill_pidfile "$STATE/ff-tunnel.pid"; kill_pidfile "$STATE/sf-tunnel.pid"
   [ "$TARGET" = macos ] && rm -f "$(sf_state_file)"
@@ -246,7 +377,7 @@ cmd_status() {
     if [ -f "$STATE/$p.pid" ] && kill -0 "$(cat "$STATE/$p.pid")" 2> /dev/null; then echo "$p: running"; else echo "$p: stopped"; fi
   done
   curl -s -m 3 "http://127.0.0.1:$CDP_PORT/json/version" | grep '"Browser"' || echo "chrome: no CDP on :$CDP_PORT"
-  if [ -f "$D/vm/vm.env" ] && load_env && gssh true 2> /dev/null; then echo "vm: admin@$VM_SSH_HOST"; else echo "vm: down"; fi
+  if [ -f "$D/vm/vm.env" ] && load_env && gssh 'exit 0' 2> /dev/null; then echo "vm: $GUSER@$GHOST"; else echo "vm: down"; fi
 }
 
 SF_DRIVER_PORT=14444   # automation/lib/vm.ts vmSafariDriverUrl
@@ -266,7 +397,7 @@ start_safari() {
   "$HERE/safari/build-safari-app.sh" "$safari_dir" "$STATE/safari-build" | tail -1
   [ "${PIPESTATUS[0]}" = 0 ] || die "the Safari app did not build (pnpm safari-vite first?)"
   gssh 'pkill -x Safari; mkdir -p ~/Applications' 2> /dev/null; sleep 1
-  rsync -a --delete -e "ssh $SSH_OPTS" "$STATE/safari-build/DPM Safari Dev.app" "admin@$VM_SSH_HOST:/Users/admin/Applications/" \
+  rsync -a --delete -e "ssh $SSH_OPTS" "$STATE/safari-build/DPM Safari Dev.app" "$GUSER@$GHOST:/Users/admin/Applications/" \
     || die "could not copy the Safari app to the VM"
   echo 'rm -f /tmp/dpm-safari.out
 open -W --stdout /tmp/dpm-safari.out --stderr /tmp/dpm-safari.out ~/Applications/"DPM Safari Dev.app"
@@ -293,7 +424,7 @@ pkill -x Safari; sleep 1' | gssh 'bash -s'
     kill_pidfile "$STATE/sf-tunnel.pid"
     for i in $(seq 1 10); do lsof -nP -iTCP:"$SF_DRIVER_PORT" -sTCP:LISTEN > /dev/null || break; sleep 1; done
     nohup ssh $SSH_OPTS -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L "$SF_DRIVER_PORT":127.0.0.1:4444 \
-      "admin@$VM_SSH_HOST" 'pkill -x safaridriver; exec safaridriver -p 4444' > "$STATE/sf-tunnel.log" 2>&1 < /dev/null &
+      "$GUSER@$GHOST" 'pkill -x safaridriver; exec safaridriver -p 4444' > "$STATE/sf-tunnel.log" 2>&1 < /dev/null &
     echo $! > "$STATE/sf-tunnel.pid"
     for i in $(seq 1 15); do
       curl -s -m 2 "http://127.0.0.1:$SF_DRIVER_PORT/status" > /dev/null && { up=1; break; }
@@ -312,7 +443,9 @@ pkill -x Safari; sleep 1' | gssh 'bash -s'
 }
 
 FF_MARIONETTE_PORT=12828   # same numbers on the Mac and in the VM: Firefox puts its own port in the addresses it hands out
-FF_BIDI_PORT=19222          # (DPMBrowserExtension/automation/lib/vm.ts holds both)
+FF_BIDI_PORT=19222          # (DPMBrowserExtension/automation/lib/vm.ts holds both, per DPM_VM_TARGET)
+# Windows has ports of its own, so its Firefox runs beside a macOS or Linux VM's.
+[ "$TARGET" = windows ] && FF_MARIONETTE_PORT=12829 FF_BIDI_PORT=19223
 FF_EXTENSION_ID=DWLFirefox@devolutions.net
 FF_EXTENSION_UUID=2f1c8a6e-4b7d-4e93-9a52-6d0e3b7f1c84   # automation/lib/paths.ts firefoxExtensionUuid
 
@@ -320,13 +453,33 @@ FF_EXTENSION_UUID=2f1c8a6e-4b7d-4e93-9a52-6d0e3b7f1c84   # automation/lib/paths.
 # prompt; DPM_FIREFOX_APP for a pinned one). Linux: Mozilla's Linux ARM64 build, downloaded on the Mac (the guest's
 # own traffic goes through the proxy anyway) and unpacked as ~/firefox (DPM_FIREFOX_TARBALL for a pinned one).
 FF_LINUX_URL='https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64-aarch64&lang=en-US'
+# Windows: Mozilla's Windows ARM64 installer, downloaded on the Mac (DPM_FIREFOX_INSTALLER for a pinned one) and run
+# silently into ~\firefox, with no shortcuts and no maintenance service.
+FF_WINDOWS_URL='https://download.mozilla.org/?product=firefox-latest-ssl&os=win64-aarch64&lang=en-US'
 ensure_firefox() {
+  if [ "$TARGET" = windows ]; then
+    wps "if (Test-Path \"\$HOME\\firefox\\firefox.exe\") { exit 0 }; exit 1" > /dev/null && return 0
+    local installer=${DPM_FIREFOX_INSTALLER:-}
+    if [ -z "$installer" ]; then
+      installer=$STATE/firefox-win64-aarch64.exe
+      mkdir -p "$STATE"
+      curl -fsSL -o "$installer" "$FF_WINDOWS_URL" || die "could not download Firefox for Windows ARM64 ($FF_WINDOWS_URL)"
+    fi
+    [ -f "$installer" ] || die "no Firefox installer at $installer"
+    scp -q $SSH_OPTS "$installer" "$GUSER@$GHOST:firefox-setup.exe" || die "could not copy Firefox to the VM"
+    wps '$p = Start-Process "$HOME\firefox-setup.exe" -Wait -PassThru -ArgumentList "/S", "/InstallDirectoryPath=$HOME\firefox",
+  "/DesktopShortcut=false", "/StartMenuShortcut=false", "/TaskbarShortcut=false", "/PrivateBrowsingShortcut=false", "/MaintenanceService=false"
+Remove-Item "$HOME\firefox-setup.exe"
+if (-not (Test-Path "$HOME\firefox\firefox.exe")) { "installer exit $($p.ExitCode)"; exit 1 }
+"Firefox $((Get-Item "$HOME\firefox\firefox.exe").VersionInfo.ProductVersion) installed in the VM as ~\firefox"' || die "could not install Firefox in the VM"
+    return
+  fi
   if [ "$TARGET" = macos ]; then
     local ff_app="${DPM_FIREFOX_APP:-/Applications/Firefox.app}"
     gssh "[ -x $GHOME/Applications/Firefox.app/Contents/MacOS/firefox ]" && return 0
     [ -d "$ff_app" ] || die "no Firefox at $ff_app to copy into the VM"
     gssh "mkdir -p $GHOME/Applications"
-    rsync -a -e "ssh $SSH_OPTS" "$ff_app" "admin@$VM_SSH_HOST:$GHOME/Applications/" || die "could not copy Firefox to the VM"
+    rsync -a -e "ssh $SSH_OPTS" "$ff_app" "$GUSER@$GHOST:$GHOME/Applications/" || die "could not copy Firefox to the VM"
     echo "Firefox copied to the VM from $ff_app"
   else
     gssh "[ -x $GHOME/firefox/firefox ]" && return 0
@@ -337,7 +490,7 @@ ensure_firefox() {
       curl -fsSL -o "$tarball" "$FF_LINUX_URL" || die "could not download Firefox for Linux ARM64 ($FF_LINUX_URL)"
     fi
     [ -f "$tarball" ] || die "no Firefox tarball at $tarball"
-    scp -q $SSH_OPTS "$tarball" "admin@$VM_SSH_HOST:/tmp/firefox.tar.xz" || die "could not copy Firefox to the VM"
+    scp -q $SSH_OPTS "$tarball" "$GUSER@$GHOST:/tmp/firefox.tar.xz" || die "could not copy Firefox to the VM"
     gssh "rm -rf $GHOME/firefox && tar -xJf /tmp/firefox.tar.xz -C $GHOME && rm -f /tmp/firefox.tar.xz" \
       || die "could not unpack Firefox in the VM"
     echo "Firefox $(gssh "$GHOME/firefox/firefox --version" 2> /dev/null | awk '{print $NF}') unpacked in the VM as ~/firefox"
@@ -347,10 +500,11 @@ ensure_firefox() {
 start_firefox() {
   local ff_ext="${DPM_FIREFOX_EXT_DIR:-$(dirname "$(ext_dir)")/firefox}"
   [ -f "$ff_ext/manifest.json" ] || die "no Firefox build at $ff_ext (TARGET=firefox ./node_modules/.bin/vite build)"
+  if [ "$TARGET" = windows ]; then start_firefox_windows "$ff_ext"; return; fi
   if [ "$TARGET" = macos ]; then gssh "pkill -f 'Firefox.app/Contents/MacOS/firefox'"; else gssh "pkill -f '$GHOME/firefox/[f]irefox'"; fi 2> /dev/null
   sleep 2
   ensure_firefox
-  rsync -a --delete -e "ssh $SSH_OPTS" "$ff_ext/" "admin@$VM_SSH_HOST:$GHOME/ext-firefox/" || die "could not copy the Firefox build to the VM"
+  rsync -a --delete -e "ssh $SSH_OPTS" "$ff_ext/" "$GUSER@$GHOST:$GHOME/ext-firefox/" || die "could not copy the Firefox build to the VM"
   echo "Firefox build copied to the VM from $ff_ext (built $(stat -f '%Sm' "$ff_ext/manifest.json"))"
   { printf 'MPORT=%q\nBPORT=%q\nUUIDS=%q\nTARGET=%q\n' "$FF_MARIONETTE_PORT" "$FF_BIDI_PORT" \
       "{\"$FF_EXTENSION_ID\":\"$FF_EXTENSION_UUID\"}" "$TARGET"
@@ -410,13 +564,72 @@ EOF
   kill_pidfile "$STATE/ff-tunnel.pid"
   nohup ssh $SSH_OPTS -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
     -L "$FF_MARIONETTE_PORT":127.0.0.1:"$FF_MARIONETTE_PORT" -L "$FF_BIDI_PORT":127.0.0.1:"$FF_BIDI_PORT" \
-    "admin@$VM_SSH_HOST" > "$STATE/ff-tunnel.log" 2>&1 < /dev/null &
+    "$GUSER@$GHOST" > "$STATE/ff-tunnel.log" 2>&1 < /dev/null &
   echo $! > "$STATE/ff-tunnel.pid"
   sleep 2
   # The same ports for both targets (automation/lib/vm.ts): one VM's Firefox at a time.
   kill -0 "$(cat "$STATE/ff-tunnel.pid")" 2> /dev/null \
     || die "Firefox tunnel did not start (is the other target's Firefox tunnelled? dpm-vm --target <it> down): $(cat "$STATE/ff-tunnel.log")"
   node "$HERE/firefox-install.mjs" "ws://127.0.0.1:$FF_BIDI_PORT" "$GHOME/ext-firefox" || die "the build did not install"
+  echo
+  echo "ready (firefox): BiDi ws://127.0.0.1:$FF_BIDI_PORT, Marionette 127.0.0.1:$FF_MARIONETTE_PORT, moz-extension://$FF_EXTENSION_UUID"
+}
+
+# Windows: the same profile settings and ports, Firefox started in rdmtest's desktop session. No proxy prefs: the VM's
+# traffic already leaves from the Mac; enterprise roots: the Windows root store, which holds WARP's (vm-setup.md).
+start_firefox_windows() {
+  local ff_ext=$1 prefs
+  wps "Get-Process firefox -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like \"\$HOME\\firefox\\*\" } | Stop-Process -Force" > /dev/null
+  sleep 2
+  ensure_firefox
+  win_copy_dir "$ff_ext" "$GHOME\\ext-firefox" || die "could not copy the Firefox build to the VM"
+  echo "Firefox build copied to the VM from $ff_ext (built $(stat -f '%Sm' "$ff_ext/manifest.json"))"
+  pref() { printf 'user_pref("%s", %s);\n' "$1" "$2"; }
+  prefs=$(
+    pref marionette.port "$FF_MARIONETTE_PORT"
+    pref extensions.webextensions.uuids "\"{\\\"$FF_EXTENSION_ID\\\":\\\"$FF_EXTENSION_UUID\\\"}\""
+    pref extensions.openPopupWithoutUserGesture.enabled true
+    pref security.enterprise_roots.enabled true
+    pref browser.shell.checkDefaultBrowser false
+    pref app.update.auto false
+    pref app.update.disabledForTesting true
+    pref browser.aboutwelcome.enabled false
+    pref datareporting.policy.dataSubmissionEnabled false
+    pref toolkit.telemetry.reportingpolicy.firstRun false
+    pref browser.startup.homepage_override.mstone '"ignore"'
+    # A restart stops the previous Firefox by force: no session restore page for it.
+    pref browser.sessionstore.resume_from_crash false
+  )
+  { printf '$Prefs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("%s"))\n$BPort = %s\n' \
+      "$(printf '%s\n' "$prefs" | base64 | tr -d '\n')" "$FF_BIDI_PORT"
+    cat <<'EOF'
+$ErrorActionPreference = 'Stop'
+# One profile kept across starts (the extension's storage.local survives); user.js rewritten each time.
+$P = "$HOME\ff-profile"
+New-Item -ItemType Directory -Force $P | Out-Null
+Remove-Item "$P\WebDriverBiDiServer.json", "$P\MarionetteActivePort" -ErrorAction SilentlyContinue
+[IO.File]::WriteAllText("$P\user.js", $Prefs)
+# Required for any automation access to moz-extension:// pages; Firefox inherits it.
+$env:MOZ_REMOTE_ALLOW_SYSTEM_ACCESS = '1'
+Start-Process "$HOME\firefox\firefox.exe" -ArgumentList '--no-remote', '--marionette', '--remote-debugging-port', $BPort,
+    '--profile', "`"$P`"", 'about:blank'
+for ($i = 0; $i -lt 60; $i++) {
+    if ((Test-Path "$P\WebDriverBiDiServer.json") -and (Test-Path "$P\MarionetteActivePort")) { exit 0 }
+    Start-Sleep 1
+}
+'Firefox did not open its remote ports in 60 s'; exit 1
+EOF
+  } | wdesk 90 || die "Firefox did not start"
+  mkdir -p "$STATE"
+  kill_pidfile "$STATE/ff-tunnel.pid"
+  nohup ssh $SSH_OPTS -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+    -L "$FF_MARIONETTE_PORT":127.0.0.1:"$FF_MARIONETTE_PORT" -L "$FF_BIDI_PORT":127.0.0.1:"$FF_BIDI_PORT" \
+    "$GUSER@$GHOST" > "$STATE/ff-tunnel.log" 2>&1 < /dev/null &
+  echo $! > "$STATE/ff-tunnel.pid"
+  sleep 2
+  kill -0 "$(cat "$STATE/ff-tunnel.pid")" 2> /dev/null \
+    || die "Firefox tunnel did not start (is another target's Firefox tunnelled? dpm-vm --target <it> down): $(cat "$STATE/ff-tunnel.log")"
+  node "$HERE/firefox-install.mjs" "ws://127.0.0.1:$FF_BIDI_PORT" "$GHOME\\ext-firefox" || die "the build did not install"
   echo
   echo "ready (firefox): BiDi ws://127.0.0.1:$FF_BIDI_PORT, Marionette 127.0.0.1:$FF_MARIONETTE_PORT, moz-extension://$FF_EXTENSION_UUID"
 }
